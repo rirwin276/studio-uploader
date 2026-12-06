@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import pytest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,6 +30,8 @@ class FakeCore:
         self.activated = []
         self.ready = True
         self.product_status = "DRAFT"
+        self.product_has_image = True
+        self.products_override = None
 
     def _get_custom_shop(self, _handle):
         return {"fields": {"is_fully_ready": "true" if self.ready else "false"}}
@@ -46,7 +49,12 @@ class FakeCore:
         if "AnonymousDemoProducts" in query or "AnonymousStoreProducts" in query:
             return {
                 "products": {
-                    "nodes": [{"id": "gid://shopify/Product/1", "status": self.product_status, "tags": ["raptors-demo-a1b2c3"]}],
+                    "nodes": self.products_override if self.products_override is not None else [
+                        {"id": "gid://shopify/Product/1", "status": self.product_status,
+                         "tags": ["raptors-demo-a1b2c3"],
+                         "images": {"nodes": ([{"id": "gid://shopify/MediaImage/1"}]
+                                              if self.product_has_image else [])}}
+                    ],
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                 }
             }
@@ -273,3 +281,28 @@ def test_recovers_preview_reclassified_by_legacy_intake_worker(monkeypatch):
     result = client.get('/api/demo/status', headers={'Authorization':'Bearer '+response.json()['resume_token']})
     assert result.json()['phase'] == 'ready'
     assert states['raptors-demo-a1b2c3']['store_status'] == 'anonymous_demo_unclaimed'
+
+
+def test_incomplete_photo_less_product_is_never_activated():
+    core = FakeCore()
+    core.product_has_image = False
+    with pytest.raises(RuntimeError, match="no completed photo-backed"):
+        anonymous_demo._activate_store_products(core, "raptors-demo-a1b2c3")
+    assert core.activated == []
+    assert core.tagged.count("gid://shopify/Product/1") == 2
+
+
+def test_mixed_store_activates_only_products_with_real_images():
+    core = FakeCore()
+    core.products_override = [
+        {"id": "gid://shopify/Product/1", "status": "DRAFT",
+         "tags": ["raptors-demo-a1b2c3"],
+         "images": {"nodes": [{"id": "gid://shopify/MediaImage/1"}]}},
+        {"id": "gid://shopify/Product/2", "status": "DRAFT",
+         "tags": ["raptors-demo-a1b2c3"],
+         "images": {"nodes": []}},
+    ]
+    count = anonymous_demo._activate_store_products(core, "raptors-demo-a1b2c3")
+    assert count == 1
+    assert [entry[0] for entry in core.activated] == ["products/1.json"]
+    assert core.tagged.count("gid://shopify/Product/2") == 2
