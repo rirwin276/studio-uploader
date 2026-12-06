@@ -275,7 +275,7 @@ async def _save_logo_session(core: Any, upload: UploadFile, handle: str) -> str:
     return session_id
 
 
-def _tag_products(core: Any, product_ids: Iterable[str]) -> None:
+def _tag_products(core: Any, product_ids: Iterable[str], *extra_tags: str) -> None:
     mutation = """
     mutation TagAnonymousDemoProduct($id: ID!, $tags: [String!]!) {
       tagsAdd(id: $id, tags: $tags) { node { id } userErrors { field message } }
@@ -284,7 +284,7 @@ def _tag_products(core: Any, product_ids: Iterable[str]) -> None:
     for product_id in product_ids:
         if not product_id:
             continue
-        result = core._shopify_graphql(mutation, {"id": product_id, "tags": [_PRODUCT_TAG]})
+        result = core._shopify_graphql(mutation, {"id": product_id, "tags": list(dict.fromkeys([_PRODUCT_TAG, *extra_tags]))})
         errors = ((result.get("tagsAdd") or {}).get("userErrors")) or []
         if errors:
             raise RuntimeError("Unable to mark anonymous demo product")
@@ -299,22 +299,42 @@ def _tag_existing_store_products(core: Any, handle: str) -> None:
     query = """
     query AnonymousDemoProducts($query: String!, $after: String) {
       products(first: 100, query: $query, after: $after) {
-        nodes { id }
+        nodes { id status images(first:1) { nodes { id } } }
         pageInfo { hasNextPage endCursor }
       }
     }
     """
     product_ids: list[str] = []
+    missing: list[Dict[str, Any]] = []
     cursor = None
     while True:
         result = core._shopify_graphql(query, {"query": f"tag:{handle}", "after": cursor})
         connection = result.get("products") or {}
-        product_ids.extend(str(node.get("id") or "") for node in (connection.get("nodes") or []))
+        for node in connection.get("nodes") or []:
+            gid = str(node.get("id") or "")
+            if not gid:
+                continue
+            product_ids.append(gid)
+            if not ((node.get("images") or {}).get("nodes") or []):
+                missing.append(node)
         page = connection.get("pageInfo") or {}
         if not page.get("hasNextPage") or not page.get("endCursor"):
             break
         cursor = str(page["endCursor"])
     _tag_products(core, product_ids)
+    for item in missing:
+        gid = str(item["id"])
+        # Draft products never render in checkout. Hidden also ensures the
+        # preview and any later claim cannot publish the incomplete item.
+        _tag_products(core, [gid], "ss-preview-hidden", "ss-incomplete-mockups")
+        if str(item.get("status") or "").upper() == "ACTIVE":
+            legacy_id = gid.rsplit("/", 1)[-1]
+            if not legacy_id.isdigit():
+                raise RuntimeError("Invalid anonymous product ID")
+            core._shopify_rest_put(
+                f"products/{legacy_id}.json",
+                {"product": {"id": int(legacy_id), "status": "draft", "published": False}},
+            )
 
 
 def _run_build(

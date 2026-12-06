@@ -43,7 +43,7 @@ class FakeCore:
         if "AnonymousDemoProducts" in query:
             return {
                 "products": {
-                    "nodes": [{"id": "gid://shopify/Product/1"}],
+                    "nodes": [{"id": "gid://shopify/Product/1", "status": "DRAFT", "images": {"nodes": [{"id": "gid://shopify/MediaImage/1"}]}}],
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                 }
             }

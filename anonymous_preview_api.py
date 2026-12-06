@@ -89,7 +89,11 @@ def products(core, handle):
     while True:
         data = core._shopify_graphql(PRODUCT_QUERY, {"query": f"tag:{handle}", "after": after})["products"]
         for product in data.get("nodes") or []:
-            if handle in product.get("tags", []) and MARKER in product.get("tags", []):
+            tags = product.get("tags", [])
+            # Never present an unfinished draft as selectable merchandise,
+            # even if a module exited before recording its product ID.
+            images = ((product.get("images") or {}).get("nodes") or [])
+            if handle in tags and MARKER in tags and HIDDEN not in tags and images:
                 result.append(product)
         page = data.get("pageInfo") or {}
         if not page.get("hasNextPage"):
