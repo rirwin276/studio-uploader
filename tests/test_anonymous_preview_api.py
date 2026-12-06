@@ -24,9 +24,11 @@ def test_only_claimed_visible_products_activate(monkeypatch):
 
 def test_product_search_results_require_exact_store_and_marker():
     core=SimpleNamespace(_shopify_graphql=lambda *a:{"products":{"nodes":[
-        {"id":"ours","tags":["team-demo-abc123",api.MARKER]},
-        {"id":"another","tags":["other-demo-abc123",api.MARKER]},
-        {"id":"not-preview","tags":["team-demo-abc123"]}],"pageInfo":{"hasNextPage":False}}})
+        {"id":"ours","tags":["team-demo-abc123",api.MARKER],"images":{"nodes":[{"url":"https://cdn.shopify.com/ours.jpg"}]}},
+        {"id":"another","tags":["other-demo-abc123",api.MARKER],"images":{"nodes":[{"url":"https://cdn.shopify.com/other.jpg"}]}},
+        {"id":"not-preview","tags":["team-demo-abc123"],"images":{"nodes":[{"url":"https://cdn.shopify.com/x.jpg"}]}},
+        {"id":"missing-photo","tags":["team-demo-abc123",api.MARKER],"images":{"nodes":[]}},
+        {"id":"hidden-photo","tags":["team-demo-abc123",api.MARKER,api.HIDDEN],"images":{"nodes":[{"url":"https://cdn.shopify.com/y.jpg"}]}}],"pageInfo":{"hasNextPage":False}}})
     assert [p["id"] for p in api.products(core,"team-demo-abc123")] == ["ours"]
 
 
