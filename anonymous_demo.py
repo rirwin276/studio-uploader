@@ -355,7 +355,7 @@ def _activate_store_products(core: Any, handle: str) -> int:
     query = """
     query AnonymousStoreProducts($query: String!, $after: String) {
       products(first: 100, query: $query, after: $after) {
-        nodes { id status tags }
+        nodes { id status tags images(first:1) { nodes { id } } }
         pageInfo { hasNextPage endCursor }
       }
     }
@@ -373,20 +373,37 @@ def _activate_store_products(core: Any, handle: str) -> int:
     if not products:
         raise RuntimeError("Finished anonymous store has no products tagged for its collection")
     _tag_products(core, [str(product.get("id") or "") for product in products], handle)
+    activated_or_visible = 0
     for product in products:
-        if "ss-preview-hidden" in (product.get("tags") or []):
-            continue
-        if str(product.get("status") or "").upper() == "ACTIVE":
-            continue
-        legacy_id = str(product.get("id") or "").rsplit("/", 1)[-1]
+        gid = str(product.get("id") or "")
+        legacy_id = gid.rsplit("/", 1)[-1]
         if not legacy_id.isdigit():
             raise RuntimeError("Invalid product identifier in anonymous store")
-        core._shopify_rest_put(
-            f"products/{legacy_id}.json",
-            {"product": {"id": int(legacy_id), "status": "active", "published": True}},
-        )
-    return len(products)
-
+        has_photo = bool(((product.get("images") or {}).get("nodes") or []))
+        hidden = "ss-preview-hidden" in (product.get("tags") or [])
+        if not has_photo:
+            # A module may have failed AFTER creating its draft but BEFORE
+            # returning its product ID to the orchestrator. Never rely solely
+            # on its final created_products list for safety.
+            if not hidden:
+                _tag_products(core, [gid], "ss-preview-hidden", "ss-incomplete-mockups")
+            if str(product.get("status") or "").upper() == "ACTIVE":
+                core._shopify_rest_put(
+                    f"products/{legacy_id}.json",
+                    {"product": {"id": int(legacy_id), "status": "draft", "published": False}},
+                )
+            continue
+        if hidden:
+            continue
+        if str(product.get("status") or "").upper() != "ACTIVE":
+            core._shopify_rest_put(
+                f"products/{legacy_id}.json",
+                {"product": {"id": int(legacy_id), "status": "active", "published": True}},
+            )
+        activated_or_visible += 1
+    if activated_or_visible <= 0:
+        raise RuntimeError("Anonymous preview has no completed photo-backed products to show")
+    return activated_or_visible
 
 def _run_build(
     core: Any,
