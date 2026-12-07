@@ -63,6 +63,7 @@ def test_normal_form_operator_build_leaves_customer_owner_unclaimed(boundary, op
     assert thread.call_args.kwargs["target"] is core._run_shopify_provision_job
     args = thread.call_args.kwargs["args"]
     assert args[1:8] == ("Handoff Test", "handoff-test", "", "soccer", "Navy", "fixture-session", None)
+    assert thread.call_args.kwargs["kwargs"] == {"dashboard_creator_id": "101"}
     thread.return_value.start.assert_called_once()
 
 
@@ -74,6 +75,7 @@ def test_customers_create_their_own_store_as_owner(boundary, customer_tags):
     assert job.call_args.kwargs["owner_customer_id"] == "101"
     assert job.call_args.kwargs["claimable"] is False
     assert thread.call_args.kwargs["args"][3] == "101"
+    assert thread.call_args.kwargs["kwargs"] == {}
     store.assert_not_called()
 
 
