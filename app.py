@@ -1354,6 +1354,7 @@ def _run_shopify_provision_job(
     main_session_id: str,
     secondary_session_id: Optional[str],
     placement_profile: Optional[Dict[str, Any]] = None,
+    dashboard_creator_id: str = "",
 ):
     _job_set(job_id, status="running", started_at=time.time())
 
@@ -1421,6 +1422,20 @@ def _run_shopify_provision_job(
             )
             return
 
+        # The founder can track a claimable store without consuming its
+        # first customer ownership slot. Provisioning already creates the
+        # collection/metaobject and queues the garment build before returning.
+        if dashboard_creator_id:
+            try:
+                _customer_add_tags(
+                    _ensure_gid_customer(dashboard_creator_id),
+                    [f"storefront-admin--{storefront_handle.strip()}",
+                     f"storefront-member--{storefront_handle.strip()}"],
+                )
+            except Exception as exc:
+                print(f"⚠️ Store provisioned but creator dashboard tagging failed: {exc}", flush=True)
+                _job_set(job_id, dashboard_tag_error="Could not add creator dashboard tags")
+
         _job_set(
             job_id,
             status="succeeded",
@@ -1461,6 +1476,7 @@ async def storefront_request(
     if not storefront_handle.strip():
         return JSONResponse({"error": "storefront_handle is required"}, status_code=400)
     customer_id = (customer_id or "").strip()
+    dashboard_creator_id = ""
     if claimable:
         denied = _require_admin_secret(request)
         if denied is not None:
@@ -1486,6 +1502,7 @@ async def storefront_request(
                         {"error": "A store already uses this handle. Choose a different store name to build a new store."},
                         status_code=409,
                     )
+                dashboard_creator_id = owner_customer_id
                 owner_customer_id = ""
                 claimable = True
         except Exception:
@@ -1611,6 +1628,7 @@ async def storefront_request(
             main_session_id,
             secondary_session_id,
         ),
+        kwargs={"dashboard_creator_id": dashboard_creator_id} if dashboard_creator_id else {},
         daemon=True,
     )
     t.start()
