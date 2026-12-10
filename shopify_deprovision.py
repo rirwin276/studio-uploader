@@ -599,15 +599,43 @@ def delete_files(file_gids: List[str]) -> None:
     unique = list(dict.fromkeys(str(gid) for gid in file_gids if gid))
     for offset in range(0, len(unique), 100):
         batch = unique[offset:offset + 100]
-        data = shopify_graphql(q, {"fileIds": batch})
-        res = data.get("fileDelete") or {}
-        errs = res.get("userErrors") or []
-        if errs:
-            raise RuntimeError(f"fileDelete userErrors: {json.dumps(errs, indent=2)}")
-        deleted = {str(gid) for gid in (res.get("deletedFileIds") or [])}
-        missing = [gid for gid in batch if gid not in deleted]
-        if missing:
-            raise RuntimeError(f"fileDelete did not confirm deletion of: {missing}")
+        # Product deletion can already remove its MediaImages; the Files
+        # search index may also return stale IDs. Only tolerate a missing-file
+        # error after an authoritative lookup confirms which IDs are gone.
+        while batch:
+            data = shopify_graphql(q, {"fileIds": batch})
+            res = data.get("fileDelete") or {}
+            errs = res.get("userErrors") or []
+            if not errs:
+                deleted = {str(gid) for gid in (res.get("deletedFileIds") or [])}
+                missing = [gid for gid in batch if gid not in deleted]
+                if missing:
+                    raise RuntimeError(f"fileDelete did not confirm deletion of: {missing}")
+                break
+            if not all(
+                "file id" in str(err.get("message", "")).lower()
+                and ("do not exist" in str(err.get("message", "")).lower()
+                     or "does not exist" in str(err.get("message", "")).lower())
+                for err in errs
+            ):
+                raise RuntimeError(f"fileDelete userErrors: {json.dumps(errs, indent=2)}")
+            lookup = shopify_graphql(
+                "query verifyFiles($ids: [ID!]!) { nodes(ids: $ids) { id } }",
+                {"ids": batch},
+            )
+            nodes = lookup.get("nodes")
+            if not isinstance(nodes, list) or len(nodes) != len(batch):
+                raise RuntimeError("Could not verify missing Shopify files")
+            remaining = []
+            for gid, node in zip(batch, nodes):
+                if node is None:
+                    continue
+                if not isinstance(node, dict) or node.get("id") != gid:
+                    raise RuntimeError("Unexpected Shopify file verification result")
+                remaining.append(gid)
+            if len(remaining) == len(batch):
+                raise RuntimeError(f"fileDelete userErrors: {json.dumps(errs, indent=2)}")
+            batch = remaining
 
 
 # -----------------------------
