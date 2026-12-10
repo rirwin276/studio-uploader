@@ -150,3 +150,65 @@ def test_file_delete_requires_confirmation_for_every_gid(deprovision, monkeypatc
             "gid://shopify/MediaImage/1",
             "gid://shopify/MediaImage/2",
         ])
+
+
+def test_file_delete_retries_only_remaining_files(deprovision, monkeypatch):
+    gone = "gid://shopify/MediaImage/1"
+    live = "gid://shopify/MediaImage/2"
+    calls = []
+
+    def graphql(query, variables):
+        calls.append(variables)
+        if "verifyFiles" in query:
+            return {"nodes": [None, {"id": live}]}
+        if variables["fileIds"] == [gone, live]:
+            return {"fileDelete": {"deletedFileIds": [], "userErrors": [
+                {"message": f"File ids {gone} do not exist."}
+            ]}}
+        assert variables["fileIds"] == [live]
+        return {"fileDelete": {"deletedFileIds": [live], "userErrors": []}}
+
+    monkeypatch.setattr(deprovision, "shopify_graphql", graphql)
+    deprovision.delete_files([gone, live])
+    assert calls == [
+        {"fileIds": [gone, live]}, {"ids": [gone, live]}, {"fileIds": [live]}
+    ]
+
+
+def test_file_delete_all_already_gone(deprovision, monkeypatch):
+    gid = "gid://shopify/MediaImage/1"
+
+    def graphql(query, variables):
+        if "verifyFiles" in query:
+            return {"nodes": [None]}
+        return {"fileDelete": {"deletedFileIds": [], "userErrors": [
+            {"message": f"File id {gid} does not exist."}
+        ]}}
+
+    monkeypatch.setattr(deprovision, "shopify_graphql", graphql)
+    deprovision.delete_files([gid])
+
+
+def test_file_delete_missing_error_but_file_still_exists(deprovision, monkeypatch):
+    gid = "gid://shopify/MediaImage/1"
+
+    def graphql(query, variables):
+        if "verifyFiles" in query:
+            return {"nodes": [{"id": gid}]}
+        return {"fileDelete": {"deletedFileIds": [], "userErrors": [
+            {"message": f"File id {gid} does not exist."}
+        ]}}
+
+    monkeypatch.setattr(deprovision, "shopify_graphql", graphql)
+    with pytest.raises(RuntimeError, match="userErrors"):
+        deprovision.delete_files([gid])
+
+
+def test_file_delete_other_error_not_ignored(deprovision, monkeypatch):
+    monkeypatch.setattr(deprovision, "shopify_graphql", lambda *_: {
+        "fileDelete": {"deletedFileIds": [], "userErrors": [
+            {"message": "Access denied"}
+        ]}
+    })
+    with pytest.raises(RuntimeError, match="Access denied"):
+        deprovision.delete_files(["gid://shopify/MediaImage/1"])
