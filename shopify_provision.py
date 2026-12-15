@@ -421,7 +421,10 @@ def _sport_tag_from_type(type_of_store: str) -> str:
     return ""
 
 
-def collection_create_smart(title: str, handle: str, tag_value: str, sport_tag: str = "") -> str:
+def collection_create_smart(
+    title: str, handle: str, tag_value: str, sport_tag: str = "",
+    *, receipt: Optional[Dict[str, bool]] = None,
+) -> str:
     q = """
     mutation collectionCreate($input: CollectionInput!) {
       collectionCreate(input: $input) {
@@ -438,14 +441,34 @@ def collection_create_smart(title: str, handle: str, tag_value: str, sport_tag: 
             "ruleSet": smart_collection_rule_set(tag_value, sport_tag),
         }
     }
+    correlation = os.getenv("SS_INTRO_CORRELATION", "")
+    if receipt is not None and re.fullmatch(r"[0-9a-f]{32}", correlation):
+        variables["input"]["metafields"] = [{
+            "namespace": "custom",
+            "key": "ss_intro_v1",
+            "type": "single_line_text_field",
+            "value": "pending:" + correlation,
+        }]
+
     data = shopify_graphql(q, variables)
     res = data["collectionCreate"]
     errs = res.get("userErrors") or []
+    # Retry only an explicit rejection of the optional field, with no new
+    # collection. Never retry uncertain writes, handle conflicts or HTTP errors.
+    if ("metafields" in variables["input"] and not res.get("collection") and errs
+            and all("metafields" in (err.get("field") or []) for err in errs)):
+        print("[build-notice] marker rejected; creating without intro", flush=True)
+        plain = {k: v for k, v in variables["input"].items() if k != "metafields"}
+        variables = {"input": plain}
+        res = shopify_graphql(q, variables)["collectionCreate"]
+        errs = res.get("userErrors") or []
     if errs:
         raise RuntimeError(f"collectionCreate userErrors: {json.dumps(errs, indent=2)}")
     col = res.get("collection")
     if not col:
         raise RuntimeError("collectionCreate returned no collection")
+    if receipt is not None:
+        receipt["marked"] = "metafields" in variables["input"] and col.get("handle") == handle
     return col["id"]
 
 
@@ -645,6 +668,8 @@ def trigger_printful_automation(
     type_of_store: str,
     primary_color: str,
     placement_profile: Optional[Dict[str, Any]] = None,
+    *,
+    receipt: Optional[Dict[str, bool]] = None,
 ) -> str:
     """
     Tries these endpoints in order:
@@ -683,7 +708,15 @@ def trigger_printful_automation(
             )
 
         try:
-            print("🧵 Printful Automation response:", r.json())
+            answer = r.json()
+            print("🧵 Printful Automation response:", answer)
+            if receipt is not None and isinstance(answer, dict):
+                receipt["accepted"] = (
+                    answer.get("status") == "ok"
+                    and answer.get("deduped") is False
+                    and bool(answer.get("job_id"))
+                    and answer.get("store_handle") == store_handle
+                )
         except Exception:
             print("🧵 Printful Automation response (text):", r.text[:500])
 
@@ -758,6 +791,7 @@ def provision(
             print("⚠️ Secondary logo failed — skipping:", str(e))
 
     # 3) Create or update collection
+    receipt: Dict[str, bool] = {}
     existing = collection_by_handle(handle)
     if existing:
         collection_gid = existing["id"]
@@ -765,7 +799,7 @@ def provision(
         collection_update_smart(collection_gid, storefront_name, handle, tag_value, sport_tag)
     else:
         print("🆕 Creating collection…")
-        collection_gid = collection_create_smart(storefront_name, handle, tag_value, sport_tag)
+        collection_gid = collection_create_smart(storefront_name, handle, tag_value, sport_tag, receipt=receipt)
 
     print("✅ Collection ready:", collection_gid)
 
@@ -803,6 +837,7 @@ def provision(
 
     # 7) Trigger Printful Automation ONLY
     used_printful_url = trigger_printful_automation(
+        receipt=receipt,
         store_handle=handle,
         type_of_store=(type_of_store or ""),
         primary_color=primary_color_value,
@@ -822,6 +857,8 @@ def provision(
         "primary_color": primary_color_value,
         "customer_tags_added": customer_tags_added,
         "printful_automation_url": used_printful_url,
+        "new_build_queued": not existing and receipt.get("accepted", False),
+        "intro_marked": receipt.get("marked", False),
     }
 
 

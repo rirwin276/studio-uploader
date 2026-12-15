@@ -1385,12 +1385,16 @@ def _run_shopify_provision_job(
 
     print("🚀 Provision cmd:", " ".join(cmd))
 
+    # A per-attempt correlation code travels only in the child environment,
+    # never in the public job status, logged command, or provision result.
+    source = _job_get(job_id).get("source")
+    correlation = secrets.token_hex(16) if source in ("signed_storefront", "anonymous_demo") else ""
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            env=os.environ.copy(),
+            env={**os.environ, "SS_INTRO_CORRELATION": correlation},
             timeout=900,
         )
 
@@ -1418,6 +1422,13 @@ def _run_shopify_provision_job(
                 stderr=stderr[-12000:],
             )
             return
+
+        # Use the long-lived uploader process. The provisioner exits immediately.
+        try:
+            from build_notice import enqueue_build_notice
+            enqueue_build_notice(source, storefront_handle.strip(), stdout, correlation, NOTIFY_EMAIL)
+        except Exception:
+            print("[build-notice] could not enqueue", flush=True)
 
         _job_set(
             job_id,
@@ -1459,6 +1470,8 @@ async def storefront_request(
     if not storefront_handle.strip():
         return JSONResponse({"error": "storefront_handle is required"}, status_code=400)
     customer_id = (customer_id or "").strip()
+    # Preserve the submission path even when the founder creates a claimable store.
+    submission_source = "claimable_api" if claimable else "signed_storefront"
     if claimable:
         denied = _require_admin_secret(request)
         if denied is not None:
@@ -1586,6 +1599,7 @@ async def storefront_request(
     _job_set(
         job_id,
         status="queued",
+        source=submission_source,
         storefront_name=storefront_name,
         storefront_handle=storefront_handle,
         owner_customer_id=owner_customer_id,

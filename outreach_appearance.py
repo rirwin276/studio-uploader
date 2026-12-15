@@ -170,6 +170,8 @@ def apply(core: Any, handle: str, state: Dict[str, Any] | None = None) -> bool:
             return False
 
         settings = settings_for(state)
+        if state.get("source") == outreach_tracking.ANONYMOUS_DEMO_SOURCE:
+            settings["initial_look_v1"] = True
         data = core._shopify_graphql(
             _MUTATION,
             {
