@@ -21,7 +21,7 @@ import numpy as np
 import requests
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from PIL import Image
+from PIL import Image, ImageChops
 
 from outreach_assets import (
     MIN_REVIEWED_LOGO_WIDTH,
@@ -298,7 +298,15 @@ def _prepare_remote_logo(
         raise OutreachIntakeError("logo image has no visible artwork")
     if alpha_min != 0:
         try:
-            image = core._photoroom_remove_bg(guarded).convert("RGBA")
+            # The segmentation provider can return a lower-resolution
+            # preview. Use only its alpha so fine RGB detail stays intact.
+            mask = core._photoroom_remove_bg(guarded).convert("RGBA").getchannel("A")
+            if mask.size != guarded.size:
+                if abs(mask.width * guarded.height - mask.height * guarded.width) > 2 * max(guarded.size):
+                    raise ValueError("Unexpected crop from the background-removal service")
+                mask = mask.resize(guarded.size, Image.Resampling.LANCZOS)
+            image = guarded
+            image.putalpha(ImageChops.darker(guarded.getchannel("A"), mask))
         except Exception as exc:
             raise OutreachIntakeError("automatic logo background removal failed") from exc
     else:
