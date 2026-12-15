@@ -17,6 +17,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 import outreach_tracking
+from product_visibility import initial_build_pending
 
 
 _SAFE_HANDLE = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
@@ -118,6 +119,8 @@ def _confirm_unclaimed(core: Any, handle: str, state: Dict[str, Any]) -> bool:
             if not shop:
                 return False
             fields = shop.get("fields") or {}
+            if initial_build_pending(fields, state):
+                return False
             owner = core._normalize_store_owner(fields.get("owner_customer_id") or "")
             collection = fields.get("collection_gid")
             marker = core._get_collection_claim_owner(collection) if collection else ""
