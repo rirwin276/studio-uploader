@@ -6,14 +6,12 @@ import app as core
 
 app = core.app
 
-# Request-mode safety improvement:
-# The normal uploader already trims/pads AI-cleaned assets. For request storefronts,
-# do the same safe transparent-padding trim for the original path too, so using
-# "Use Original" still creates a properly normalized storefront logo.
+# fixed_app loads this override for storefront requests, including demo shops.
+# Remove the padding only. Never rasterize the master to a fixed-size square.
 def _request_build_original_assets(session_id: str):
     p = core._paths(session_id)
     master = core.Image.open(p["orig_master"]).convert("RGBA")
-    original_final = core._normalize_logo(master, target_size=core.TARGET_PX)
+    original_final = core._trim_transparent_padding(master)
     original_preview = core._center_preview(original_final, canvas_size=core.PREVIEW_PX)
     core._save_png(original_preview, p["orig_preview"])
     core._save_png(original_final, p["orig_curr"])
