@@ -331,7 +331,9 @@ def _to_target(core: Any, image: Image.Image) -> Image.Image:
     called it, so a 260px mark was being stretched sixteen times by plain
     interpolation and shipped as a print file.
     """
-    working = image.convert("RGBA")
+    working = _crop_to_artwork(image)
+    if working.width >= TARGET_WIDTH:
+        return working
     if working.width < TARGET_WIDTH:
         upscale = getattr(core, "_true_upscale_if_needed", None)
         if callable(upscale):

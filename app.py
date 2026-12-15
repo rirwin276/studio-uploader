@@ -713,9 +713,10 @@ def _dehalo_cutout(img: Image.Image) -> Image.Image:
 def _apply_cutout_alpha_to_original(original_rgba: Image.Image, cutout_rgba: Image.Image) -> Image.Image:
     original_rgba = original_rgba.convert("RGBA")
     cutout_rgba = cutout_rgba.convert("RGBA")
-    cutout_alpha = cutout_rgba.split()[-1].resize(original_rgba.size, Image.LANCZOS)
+    from PIL import ImageChops
+    cutout_alpha = cutout_rgba.getchannel("A").resize(original_rgba.size, Image.LANCZOS)
     out = original_rgba.copy()
-    out.putalpha(cutout_alpha)
+    out.putalpha(ImageChops.darker(original_rgba.getchannel("A"), cutout_alpha))
     return out
 
 
@@ -843,11 +844,11 @@ def _true_upscale_if_needed(img: Image.Image, target_px: int) -> Image.Image:
 def _build_original_assets(session_id: str):
     p = _paths(session_id)
     master = Image.open(p["orig_master"]).convert("RGBA")
-    original_final = _normalize_preserve_original(master, target_size=TARGET_PX)
-    original_preview = _center_preview(original_final, canvas_size=PREVIEW_PX)
-
+    # Resizing is for the preview only. The active Shopify asset must retain
+    # the real source dimensions, including for uploads smaller than TARGET_PX.
+    original_preview = _center_preview(master, canvas_size=PREVIEW_PX)
     _save_png(original_preview, p["orig_preview"])
-    _save_png(original_final, p["orig_curr"])
+    p["orig_curr"].write_bytes(p["orig_master"].read_bytes())
 
 
 def _write_active_files(session_id: str, version: str):
@@ -940,15 +941,12 @@ def _process_session_ai(session_id: str):
         _sess_set(session_id, stage="trimming")
         result = _trim_transparent_padding(result, alpha_threshold=6)
 
-        _sess_set(session_id, stage="upscaling")
-        result = _true_upscale_if_needed(result, UPSCALE_TARGET_PX)
-
+        # Keep the native, trimmed cutout for production. Interpolating or
+        # generating pixels here makes placement resolution checks unreliable.
         _sess_set(session_id, stage="building_final")
-        final_img = _normalize_logo(result, target_size=TARGET_PX)
-        preview_img = _center_preview(final_img, canvas_size=PREVIEW_PX)
-
+        preview_img = _center_preview(result, canvas_size=PREVIEW_PX)
         _save_png(preview_img, p["ai_preview"])
-        _save_png(final_img, p["ai_curr"])
+        _save_png(result, p["ai_curr"])
 
         _write_active_files(session_id, "processed")
 
@@ -6948,7 +6946,7 @@ def ui(
           <div class="guide-card">
             <div class="guide-title">AI is optional</div>
             <div class="guide-text">
-              After upload, you can keep the original image or send it for background removal and upscale.
+              Keep your original or remove the background. Both use your full-resolution artwork.
             </div>
           </div>
 
@@ -7049,7 +7047,7 @@ def ui(
     cleaning_edges: "Cleaning edges…",
     checking_quality: "Checking quality…",
     trimming: "Trimming spacing…",
-    upscaling: "Upscaling image…",
+    upscaling: "Checking artwork…",
     building_final: "Building final image…",
     ready: "Processed image ready ✓",
     failed: "Processing failed"
@@ -7059,7 +7057,7 @@ def ui(
     "Preparing preview…",
     "Sending to AI cleanup…",
     "Cleaning edges…",
-    "Upscaling image…",
+    "Checking artwork…",
     "Building final image…"
   ];
 

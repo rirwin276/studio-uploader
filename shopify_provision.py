@@ -356,6 +356,8 @@ def file_wait_ready(file_id: str, max_wait_s: int = FILE_READY_MAX_WAIT_S) -> Di
 
 
 def upload_png_to_shopify_files(png_bytes: bytes, filename: str, alt: str) -> Tuple[str, str]:
+    from logo_upload import prepare_logo_png
+    png_bytes = prepare_logo_png(png_bytes)
     target = staged_upload_create(filename=filename, mime_type="image/png")
     resource_url = staged_upload_post(target, png_bytes, mime_type="image/png")
     file_id = file_create_from_resource_url(resource_url, alt=alt, prefer_image=True)
