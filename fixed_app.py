@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import logging
 import re
 import threading
@@ -12,6 +13,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 import app as core
+from product_visibility import is_incomplete, initial_build_pending
 import request_mode_app as wrapped
 
 app = wrapped.app
@@ -40,7 +42,11 @@ def _remove_route(path: str, method: str) -> None:
 _remove_route("/admin/store/{handle}/products", "GET")
 
 _QUERY = """
-query AdminStoreProducts($query: String!, $after: String) {
+query AdminStoreProducts($query: String!, $after: String, $store: MetaobjectHandleInput!) {
+  shop: metaobjectByHandle(handle: $store) {
+    status: field(key: "status") { value }
+    ready: field(key: "is_fully_ready") { value }
+  }
   products(first: 50, query: $query, after: $after, sortKey: UPDATED_AT, reverse: true) {
     edges {
       node {
@@ -85,7 +91,8 @@ def _graphql_products(search: str, cursor: str | None) -> Dict[str, Any]:
         "X-Shopify-Access-Token": core._SHOPIFY_ACCESS_TOKEN,
         "Connection": "close",
     }
-    payload = {"query": _QUERY, "variables": {"query": search, "after": cursor}}
+    store = {"type": os.getenv("METAOBJECT_TYPE", "custom_shop").strip(), "handle": search.removeprefix("tag:")}
+    payload = {"query": _QUERY, "variables": {"query": search, "after": cursor, "store": store}}
     last_error: Exception | None = None
 
     for attempt in range(2):
@@ -133,10 +140,16 @@ def admin_store_list_products_fixed(handle: str, request: Request):
     try:
         while True:
             data = _graphql_products(f"tag:{handle}", cursor)
+            shop = data.get("shop") or {}
+            fields = {"status": (shop.get("status") or {}).get("value"),
+                      "is_fully_ready": (shop.get("ready") or {}).get("value")}
+            if initial_build_pending(fields):
+                # Do not cache this empty result after the build finishes.
+                return {"handle": handle, "products": [], "cached": False}
             connection = data.get("products") or {}
             for edge in connection.get("edges") or []:
                 node = (edge or {}).get("node") or {}
-                if not node.get("id"):
+                if not node.get("id") or is_incomplete(node):
                     continue
                 status = str(node.get("status") or "").upper()
                 products.append({

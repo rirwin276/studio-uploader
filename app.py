@@ -21,6 +21,7 @@ import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from fastapi import FastAPI, UploadFile, File, Query, Request, Form
+from product_visibility import is_incomplete, can_show, initial_build_pending
 from fastapi.responses import JSONResponse, Response, HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -1891,6 +1892,8 @@ async def storefront_join(handle: str, request: Request):
         fields = custom_shop["fields"]
         owner_id = _normalize_store_owner(fields.get("owner_customer_id") or "")
         collection_gid = (fields.get("collection_gid") or "").strip()
+        if not owner_id and initial_build_pending(fields):
+            return JSONResponse({"error": "Store is not ready to be claimed"}, status_code=409)
         claimed_admin = False
 
         if owner_id:
@@ -4948,6 +4951,10 @@ async def admin_store_color_selections(handle: str, request: Request):
     if not isinstance(rebuild, bool):
         rebuild = bool(rebuild)
 
+    locked = _initial_product_lock(handle)
+    if locked is not None:
+        return locked
+
     try:
         _ensure_color_selection_definition()
         _upsert_color_selection(store_handle=handle, shirt_variant=shirt_variant, colors=colors)
@@ -5716,6 +5723,17 @@ async def admin_setup_blog(request: Request):
     }
 
 
+def _initial_product_lock(handle: str):
+    """Recheck the authoritative state on writes, including an already-open editor."""
+    try:
+        fields = (_get_custom_shop(handle) or {}).get("fields") or {}
+    except Exception:
+        return JSONResponse({"error": "Unable to check store status"}, status_code=503)
+    if initial_build_pending(fields):
+        return JSONResponse({"error": "Your store is still being prepared"}, status_code=409)
+    return None
+
+
 @app.get("/admin/store/{handle}/products")
 async def admin_store_list_products(handle: str, request: Request):
     """
@@ -5730,6 +5748,12 @@ async def admin_store_list_products(handle: str, request: Request):
     handle = handle.strip()
     if not handle:
         return JSONResponse({"error": "handle is required"}, status_code=400)
+
+    locked = _initial_product_lock(handle)
+    if locked is not None:
+        if locked.status_code == 409:
+            return {"handle": handle, "products": []}
+        return locked
 
     shop = os.getenv("SHOP", "").strip()
     api_version = os.getenv("API_VERSION", "2026-01").strip()
@@ -5782,6 +5806,8 @@ async def admin_store_list_products(handle: str, request: Request):
             data = (payload.get("data") or {}).get("products") or {}
             for edge in data.get("edges") or []:
                 node = edge["node"]
+                if is_incomplete(node):
+                    continue
                 products.append({
                     "id": node["id"],
                     "handle": node.get("handle") or "",
@@ -5825,6 +5851,9 @@ async def admin_store_hide_product(handle: str, product_id: str, request: Reques
     product_gid = unquote(product_id).strip()
     if not product_gid:
         return JSONResponse({"error": "product_id is required"}, status_code=400)
+    locked = _initial_product_lock(handle)
+    if locked is not None:
+        return locked
 
     try:
         body = await request.json()
@@ -5847,6 +5876,8 @@ async def admin_store_hide_product(handle: str, product_id: str, request: Reques
     """
 
     try:
+        if new_status == "ACTIVE" and not can_show(_shopify_graphql, product_gid, handle):
+            return JSONResponse({"error": "Product unavailable"}, status_code=404)
         data = _shopify_graphql(mutation, {"input": {"id": product_gid, "status": new_status}})
         result = (data.get("productUpdate") or {})
         errs = result.get("userErrors") or []
@@ -5881,6 +5912,9 @@ async def admin_store_delete_product(handle: str, product_id: str, request: Requ
     product_gid = unquote(product_id).strip()
     if not product_gid:
         return JSONResponse({"error": "product_id is required"}, status_code=400)
+    locked = _initial_product_lock(handle)
+    if locked is not None:
+        return locked
 
     mutation = """
     mutation productDelete($id: ID!) {
@@ -5940,6 +5974,9 @@ async def admin_store_pin_product(handle: str, product_id: str, request: Request
     product_gid = unquote(product_id).strip()
     if not product_gid:
         return JSONResponse({"error": "product_id is required"}, status_code=400)
+    locked = _initial_product_lock(handle)
+    if locked is not None:
+        return locked
 
     try:
         body = await request.json()

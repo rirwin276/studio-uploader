@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse
 
 import outreach_appearance
 import outreach_tracking
+from product_visibility import is_incomplete
 from anonymous_demo_retention import overnight_deadline
 
 
@@ -365,7 +366,7 @@ def _activate_store_products(core: Any, handle: str) -> int:
     while True:
         result = core._shopify_graphql(query, {"query": f"tag:{handle}", "after": cursor})
         connection = result.get("products") or {}
-        products.extend(connection.get("nodes") or [])
+        products.extend(p for p in (connection.get("nodes") or []) if not is_incomplete(p))
         page = connection.get("pageInfo") or {}
         if not page.get("hasNextPage") or not page.get("endCursor"):
             break

@@ -12,6 +12,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 import anonymous_demo as demo
+from product_visibility import is_incomplete, initial_build_pending
 import outreach_tracking
 
 MARKER = "ss-anonymous-demo"
@@ -68,6 +69,8 @@ def authorize(core, request, *, edit=False):
     if edit:
         if not demo._origin_allowed(request):
             raise HTTPException(403, "Open your preview on Stella & Sage")
+        if initial_build_pending(fields, state):
+            raise HTTPException(409, "Your store is still being prepared")
         if owner or marker or state.get("claim_status") == "claimed":
             raise HTTPException(409, "This store has been claimed. Open its normal admin page.")
     return handle, state, shop
@@ -93,7 +96,7 @@ def products(core, handle):
             # Older/partial preview builds could miss MARKER, which previously
             # made activation silently skip valid products and left a claimed
             # store empty. Draft status still prevents checkout before claim.
-            if handle in product.get("tags", []):
+            if handle in product.get("tags", []) and not is_incomplete(product):
                 result.append(product)
         page = data.get("pageInfo") or {}
         if not page.get("hasNextPage"):
@@ -147,6 +150,10 @@ def install(app, core):
     @app.get("/api/demo/store")
     def store(request: Request):
         handle, state, shop = authorize(core, request)
+        if initial_build_pending(shop.get("fields") or {}, state):
+            return JSONResponse({"handle": handle, "build": demo._public_status(handle, state),
+                "products": [], "products_ready": False, "draft_only": True},
+                headers={"Cache-Control": "no-store"})
         if activate_claimed(core, handle, shop):
             return JSONResponse({"claimed": True, "store_url": f"https://stellasageco.com/collections/{handle}",
                 "admin_url": f"https://stellasageco.com/pages/admin-powers?shop={handle}"}, headers={"Cache-Control": "no-store"})
