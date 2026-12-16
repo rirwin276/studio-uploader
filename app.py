@@ -7,6 +7,7 @@ import re
 import uuid
 import time
 import secrets
+import hashlib
 import threading
 import subprocess
 from datetime import datetime, timezone, timedelta
@@ -24,6 +25,7 @@ from fastapi import FastAPI, UploadFile, File, Query, Request, Form
 from product_visibility import is_incomplete, can_show, initial_build_pending
 from fastapi.responses import JSONResponse, Response, HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 
 
 # ----------------------------
@@ -4404,11 +4406,10 @@ def _run_store_wakeup_job(job_id: str, handle: str) -> None:
         _job_set(job_id, status="failed", finished_at=time.time(), error=str(e), log=log)
 
 
-def _delete_placement_overrides_for_store(handle: str, log: list) -> int:
+def _delete_placement_overrides_for_store(handle: str, log: list, deleted_handles: set) -> int:
     """
-    Delete all placement_override metaobjects for a given store handle.
-    Returns the count of deleted overrides.
-    Called before a logo-change rebuild so the new image uses Titan auto-placement.
+    Clear overrides only for products actually removed from this store.
+    Handle prefixes alone can match another store's products.
     """
     def _log(msg: str) -> None:
         log.append(msg)
@@ -4453,7 +4454,7 @@ def _delete_placement_overrides_for_store(handle: str, log: list) -> int:
                 node = edge["node"]
                 fields = {f["key"]: f["value"] for f in (node.get("fields") or [])}
                 product_handle = fields.get("product_handle", "")
-                if product_handle == handle or product_handle.startswith(handle + "-"):
+                if product_handle and product_handle in deleted_handles:
                     to_delete.append({"id": node["id"], "handle": node["handle"]})
 
             page_info = metaobjects.get("pageInfo") or {}
@@ -4488,17 +4489,36 @@ def _delete_placement_overrides_for_store(handle: str, log: list) -> int:
     return deleted
 
 
+def _identity_store(handle: str, confirmation: Optional[str]):
+    """Check current store state, including the saved name before any simultaneous rename."""
+    try:
+        store = _get_custom_shop(handle)
+        if not store or not store.get("id"):
+            return JSONResponse({"error": "Store not found."}, status_code=404)
+        fields = store["fields"]
+        if initial_build_pending(fields) or (fields.get("status") or "").strip().lower() == "waking":
+            return JSONResponse({"error": "Wait for your store to finish building before saving."}, status_code=409)
+        if confirmation is not None:
+            current_name = (fields.get("name") or "").strip() or handle
+            if confirmation.strip().casefold() != current_name.casefold():
+                return JSONResponse({"error": "Type the current store name to replace all products."}, status_code=422)
+            if _fr_get_state(handle).get("enabled"):
+                return JSONResponse({"error": "End the active fundraiser before rebuilding your catalog."}, status_code=409)
+        return store
+    except Exception:
+        return JSONResponse({"error": "Could not verify the store status. Try again."}, status_code=503)
+
+
 def _run_store_update_settings_job(
     job_id: str,
     handle: str,
     store_name: Optional[str],
-    primary_color: Optional[str],
-    main_session_id: Optional[str],
-    needs_rebuild: bool,
+    logo_png: Optional[bytes],
+    confirm_name: Optional[str],
+    mo_id: str,
+    primary_color: Optional[str] = None,
 ) -> None:
     """Update store display name, primary color, and/or main logo; optionally trigger sleep+rebuild."""
-    from shopify_provision import upload_png_to_shopify_files, read_session_png
-
     _job_set(job_id, status="running", started_at=time.time())
     log: list = []
 
@@ -4507,35 +4527,29 @@ def _run_store_update_settings_job(
         print(msg)
 
     try:
-        metaobject_type = os.getenv("METAOBJECT_TYPE", "custom_shop").strip()
-
-        # 1. Look up the metaobject ID by handle
-        find_q = """
-        query getMetaobject($handle: MetaobjectHandleInput!) {
-          metaobjectByHandle(handle: $handle) { id }
-        }
-        """
-        data = _shopify_graphql(find_q, {"handle": {"type": metaobject_type, "handle": handle}})
-        mo = data.get("metaobjectByHandle")
-        if not mo:
-            raise RuntimeError(f"Store not found: {handle!r}")
-        mo_id = mo["id"]
-        _log(f"✅ Found metaobject: {mo_id}")
-
-        # 2. Upload new logo if a session was provided
+        if confirm_name is not None and not logo_png:
+            raise RuntimeError("Catalog replacement requires a finalized logo.")
         logo_file_gid: Optional[str] = None
-        if main_session_id:
-            _log(f"📸 Reading session PNG for session {main_session_id}")
-            png_bytes = read_session_png(UPLOAD_DIR, main_session_id)
+        if logo_png:
+            from shopify_provision import upload_png_to_shopify_files
             _log("⬆️  Uploading logo to Shopify Files…")
             logo_file_gid, logo_file_url = upload_png_to_shopify_files(
-                png_bytes,
+                logo_png,
                 filename=f"{handle}_logo.png",
                 alt=f"{handle} logo",
             )
-            _log(f"✅ Logo uploaded: {logo_file_gid} — {logo_file_url}")
+            if not logo_file_gid or not logo_file_url:
+                raise RuntimeError("Logo upload was not confirmed.")
+            _log(f"✅ Logo uploaded: {logo_file_gid}")
 
-        # 3. Build mutation fields list — only include fields that are changing
+        if confirm_name is not None:
+            # The upload can take time. Revalidate before the first store mutation.
+            store = _identity_store(handle, confirm_name)
+            if isinstance(store, JSONResponse) or store["id"] != mo_id:
+                raise RuntimeError("The store changed while the logo was being uploaded.")
+            from shopify_sleep import sleep_store
+            from shopify_wakeup import wakeup
+
         fields_to_update = []
         if store_name:
             fields_to_update.append({"key": "name", "value": store_name})
@@ -4544,7 +4558,6 @@ def _run_store_update_settings_job(
         if logo_file_gid:
             fields_to_update.append({"key": "logo", "value": logo_file_gid})
 
-        # 4. Apply metaobject update if any fields changed
         if fields_to_update:
             update_q = """
             mutation metaobjectUpdate($id: ID!, $metaobject: MetaobjectUpdateInput!) {
@@ -4555,24 +4568,21 @@ def _run_store_update_settings_job(
             }
             """
             upd = _shopify_graphql(update_q, {"id": mo_id, "metaobject": {"fields": fields_to_update}})
-            errs = (upd.get("metaobjectUpdate") or {}).get("userErrors") or []
+            result = upd.get("metaobjectUpdate") or {}
+            errs = result.get("userErrors") or []
             if errs:
                 raise RuntimeError(f"metaobjectUpdate userErrors: {json.dumps(errs)}")
+            if (result.get("metaobject") or {}).get("id") != mo_id:
+                raise RuntimeError("Shopify did not confirm this store update.")
             _log(f"✅ Metaobject updated: {[f['key'] for f in fields_to_update]}")
         else:
             _log("ℹ️  No metaobject fields to update")
 
-        # 5. Trigger sleep → wakeup rebuild if logo or color changed
-        if needs_rebuild:
-            from shopify_sleep import sleep_store
-            from shopify_wakeup import wakeup
-
-            # If logo changed, clear placement overrides so new image uses Titan auto-placement
-            if main_session_id:
-                _delete_placement_overrides_for_store(handle, log)
-
+        if confirm_name is not None:
             _log("😴 Starting sleep (deleting products)…")
-            sleep_store(handle, mo_id, log, strict=bool(main_session_id))
+            deleted = sleep_store(handle, mo_id, log, strict=True)
+            if deleted:
+                _delete_placement_overrides_for_store(handle, log, deleted)
             _log("✅ Store slept — triggering wakeup/rebuild…")
             printful_job_id = wakeup(handle, log)
             _log(f"✅ Wakeup triggered (Printful job: {printful_job_id})")
@@ -4823,23 +4833,23 @@ async def admin_store_update_settings(
     storefront_logo_file: Optional[UploadFile] = File(None),
     logo_mode: Optional[str] = Form(None),
     confirm_rebuild: Optional[str] = Form(None),
+    confirm_name: Optional[str] = Form(None),
 ):
-    """
-    Admin-only. Update a store's display name, primary color, and/or main logo image.
-    Logo replacements require an explicit mode. Storefront-only never touches products.\n    Full rebuild requires confirmation and uses the existing sleep/wakeup pipeline.
-    Header: X-Admin-Secret: <ADMIN_SECRET>
-    Body: multipart/form-data with optional fields:
-      store_name, primary_color, main_session_id, storefront_logo_file
-    Returns: {"status": "ok", "job_id": "...", "needs_rebuild": bool}
+    """Save store identity. Only an explicitly confirmed logo replacement rebuilds the catalog.
+
+    For a rebuild, send logo_mode=rebuild, confirm_rebuild=<store handle> and
+    confirm_name=<current display name>. A rename in the same request is allowed.
     """
     denied = _require_admin_secret(request)
     if denied is not None:
         return denied
 
     handle = handle.strip()
-    if not handle:
-        return JSONResponse({"error": "handle is required"}, status_code=400)
-
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", handle):
+        return JSONResponse({"error": "Invalid store handle."}, status_code=400)
+    form = await request.form()
+    if any(len(form.getlist(key)) != 1 for key in form):
+        return JSONResponse({"error": "Submit each setting only once."}, status_code=422)
     store_name = (store_name or "").strip() or None
     primary_color = (primary_color or "").strip() or None
     main_session_id = (main_session_id or "").strip() or None
@@ -4855,24 +4865,27 @@ async def admin_store_update_settings(
     has_logo = bool(main_session_id or has_file)
     if has_logo and logo_mode not in ("storefront_only", "rebuild"):
         return JSONResponse({"error": "Choose how to change your logo. Refresh Admin Powers and try again."}, status_code=422)
-    if logo_mode == "rebuild" and (not has_logo or confirm_rebuild != handle):
+    if (not has_logo and logo_mode) or (has_file and main_session_id):
+        return JSONResponse({"error": "Choose one new logo."}, status_code=422)
+    needs_rebuild = logo_mode == "rebuild"
+    if needs_rebuild and (confirm_rebuild != handle or not (confirm_name or "").strip()):
         return JSONResponse({"error": "Confirm that you want to replace this store’s entire product catalog."}, status_code=422)
-    if has_logo and logo_mode == "storefront_only" and primary_color:
+    if not needs_rebuild and (confirm_name or confirm_rebuild):
+        return JSONResponse({"error": "Check the logo change option and try again."}, status_code=422)
+    if primary_color and (has_logo or request.url.path.endswith("/update-identity")):
         return JSONResponse({"error": "Save color changes separately from a logo-only update."}, status_code=422)
-    if main_session_id and not re.fullmatch(r"[0-9a-fA-F-]{36}", main_session_id):
-        return JSONResponse({"error": "Invalid upload session."}, status_code=422)
-    locked = _initial_product_lock(handle)
-    if locked is not None:
-        return locked
-    if logo_mode == "rebuild":
+    logo_png = None
+    if main_session_id:
+        # Freeze the exact version chosen in the uploader, never a mutable working copy.
         try:
-            if _fr_get_state(handle).get("enabled"):
-                return JSONResponse({"error": "End the active fundraiser before rebuilding your catalog."}, status_code=409)
-        except Exception:
-            return JSONResponse({"error": "Could not verify the fundraiser status. Try again."}, status_code=503)
-
-    # If a direct file upload was provided (and no session_id), create a session for it
-    if has_file and not main_session_id:
+            if str(uuid.UUID(main_session_id)) != main_session_id:
+                raise ValueError("Invalid upload session.")
+            logo_png = await run_in_threadpool(_paths(main_session_id)["final"].read_bytes)
+            if not logo_png:
+                raise ValueError("Empty upload.")
+        except (ValueError, OSError):
+            return JSONResponse({"error": "Upload expired or unfinished. Choose the logo again."}, status_code=422)
+    elif has_file:
         try:
             ct = (storefront_logo_file.content_type or "").lower()
             if ct and not ct.startswith("image/"):
@@ -4881,7 +4894,7 @@ async def admin_store_update_settings(
             file_bytes = await _read_upload_limited(storefront_logo_file, MAX_UPLOAD_BYTES)
             if not file_bytes:
                 return JSONResponse({"error": "storefront_logo_file upload was empty"}, status_code=400)
-            img = _pil_open_safe(file_bytes)
+            img = await run_in_threadpool(_pil_open_safe, file_bytes)
         except ValueError as e:
             if str(e) == "too_large":
                 return JSONResponse({"error": f"File too large (max {MAX_UPLOAD_MB}MB)"}, status_code=413)
@@ -4889,39 +4902,40 @@ async def admin_store_update_settings(
                 return JSONResponse({"error": "Image resolution too large. Please upload a smaller image."}, status_code=413)
             return JSONResponse({"error": "storefront_logo_file is not a valid image"}, status_code=400)
 
-        main_session_id = str(uuid.uuid4())
-        mp = _paths(main_session_id)
-        _save_png(img, mp["orig_master"])
-        _build_original_assets(main_session_id)
-        _write_active_files(main_session_id, "original")
+        logo_png = await run_in_threadpool(_pil_to_png_bytes, img)
 
-        _sess_set(
-            main_session_id,
-            status="uploaded",
-            stage="uploaded",
-            created_at=time.time(),
-            quality_flags=[],
-            finalized=False,
-            processing=False,
-            processed_available=False,
-            active_version="original",
-            selected=True,
-            error="",
-        )
-
-    needs_rebuild = bool(primary_color or (main_session_id and logo_mode == "rebuild"))
-
+    confirmation = confirm_name if needs_rebuild else None
+    store = await run_in_threadpool(_identity_store, handle, confirmation)
+    if isinstance(store, JSONResponse):
+        return store
+    # Suppress duplicate rebuilds from a retried form. Do not put upload IDs or
+    # artwork in job records shared with the general status endpoint.
+    rebuild_key = None
+    if needs_rebuild:
+        token = main_session_id or hashlib.sha256(logo_png).hexdigest()
+        rebuild_key = hashlib.sha256(json.dumps([handle, token, store_name]).encode()).hexdigest()
     job_id = str(uuid.uuid4())
     with _JOBS_LOCK:
-        if any(j.get("handle") == handle and j.get("kind") == "identity" and j.get("status") in ("queued", "running") for j in _JOBS.values()):
-            return JSONResponse({"error": "A store settings update is already running."}, status_code=409)
-        _JOBS[job_id] = dict(status="queued", handle=handle, kind="identity", created_at=time.time(), log=[])
+        for existing_id, job in _JOBS.items():
+            if job.get("handle") != handle:
+                continue
+            if rebuild_key and job.get("rebuild_key") == rebuild_key:
+                return {"status": "ok", "job_id": existing_id, "needs_rebuild": True}
+            if job.get("status") in ("queued", "running"):
+                return JSONResponse({"error": "A store update is already running."}, status_code=409)
+        _JOBS[job_id] = dict(status="queued", handle=handle, kind="identity", created_at=time.time(),
+                             rebuild_key=rebuild_key, log=[])
     t = threading.Thread(
         target=_run_store_update_settings_job,
-        args=(job_id, handle, store_name, primary_color, main_session_id, needs_rebuild),
+        args=(job_id, handle, store_name, logo_png, confirmation, store["id"], primary_color),
         daemon=True,
     )
-    t.start()
+    try:
+        t.start()
+    except RuntimeError:
+        with _JOBS_LOCK:
+            _JOBS.pop(job_id, None)
+        return JSONResponse({"error": "Could not start this update. Please try again."}, status_code=503)
     return {"status": "ok", "job_id": job_id, "needs_rebuild": needs_rebuild}
 
 
