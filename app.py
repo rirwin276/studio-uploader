@@ -4572,7 +4572,7 @@ def _run_store_update_settings_job(
                 _delete_placement_overrides_for_store(handle, log)
 
             _log("😴 Starting sleep (deleting products)…")
-            sleep_store(handle, mo_id, log)
+            sleep_store(handle, mo_id, log, strict=bool(main_session_id))
             _log("✅ Store slept — triggering wakeup/rebuild…")
             printful_job_id = wakeup(handle, log)
             _log(f"✅ Wakeup triggered (Printful job: {printful_job_id})")
@@ -4812,6 +4812,7 @@ async def admin_store_wakeup(handle: str, request: Request):
     return {"status": "ok", "job_id": job_id}
 
 
+@app.post("/admin/store/{handle}/update-identity")
 @app.post("/admin/store/{handle}/update-settings")
 async def admin_store_update_settings(
     handle: str,
@@ -4820,10 +4821,12 @@ async def admin_store_update_settings(
     primary_color: Optional[str] = Form(None),
     main_session_id: Optional[str] = Form(None),
     storefront_logo_file: Optional[UploadFile] = File(None),
+    logo_mode: Optional[str] = Form(None),
+    confirm_rebuild: Optional[str] = Form(None),
 ):
     """
     Admin-only. Update a store's display name, primary color, and/or main logo image.
-    If logo or color changes, triggers a sleep+rebuild (delete all products → Printful rebuild).
+    Logo replacements require an explicit mode. Storefront-only never touches products.\n    Full rebuild requires confirmation and uses the existing sleep/wakeup pipeline.
     Header: X-Admin-Secret: <ADMIN_SECRET>
     Body: multipart/form-data with optional fields:
       store_name, primary_color, main_session_id, storefront_logo_file
@@ -4847,6 +4850,26 @@ async def admin_store_update_settings(
             {"error": "At least one of store_name, primary_color, main_session_id, or storefront_logo_file is required"},
             status_code=400,
         )
+
+    # Fail closed for old tabs and malformed input: a logo upload must never implicitly delete products.
+    has_logo = bool(main_session_id or has_file)
+    if has_logo and logo_mode not in ("storefront_only", "rebuild"):
+        return JSONResponse({"error": "Choose how to change your logo. Refresh Admin Powers and try again."}, status_code=422)
+    if logo_mode == "rebuild" and (not has_logo or confirm_rebuild != handle):
+        return JSONResponse({"error": "Confirm that you want to replace this store’s entire product catalog."}, status_code=422)
+    if has_logo and logo_mode == "storefront_only" and primary_color:
+        return JSONResponse({"error": "Save color changes separately from a logo-only update."}, status_code=422)
+    if main_session_id and not re.fullmatch(r"[0-9a-fA-F-]{36}", main_session_id):
+        return JSONResponse({"error": "Invalid upload session."}, status_code=422)
+    locked = _initial_product_lock(handle)
+    if locked is not None:
+        return locked
+    if logo_mode == "rebuild":
+        try:
+            if _fr_get_state(handle).get("enabled"):
+                return JSONResponse({"error": "End the active fundraiser before rebuilding your catalog."}, status_code=409)
+        except Exception:
+            return JSONResponse({"error": "Could not verify the fundraiser status. Try again."}, status_code=503)
 
     # If a direct file upload was provided (and no session_id), create a session for it
     if has_file and not main_session_id:
@@ -4886,12 +4909,13 @@ async def admin_store_update_settings(
             error="",
         )
 
-    # needs_rebuild is True when logo or color changes; note that when a direct file upload
-    # is provided, main_session_id is assigned above before this check, so it is included.
-    needs_rebuild = bool(primary_color or main_session_id)
+    needs_rebuild = bool(primary_color or (main_session_id and logo_mode == "rebuild"))
 
     job_id = str(uuid.uuid4())
-    _job_set(job_id, status="queued", handle=handle, created_at=time.time(), log=[])
+    with _JOBS_LOCK:
+        if any(j.get("handle") == handle and j.get("kind") == "identity" and j.get("status") in ("queued", "running") for j in _JOBS.values()):
+            return JSONResponse({"error": "A store settings update is already running."}, status_code=409)
+        _JOBS[job_id] = dict(status="queued", handle=handle, kind="identity", created_at=time.time(), log=[])
     t = threading.Thread(
         target=_run_store_update_settings_job,
         args=(job_id, handle, store_name, primary_color, main_session_id, needs_rebuild),
@@ -4899,6 +4923,18 @@ async def admin_store_update_settings(
     )
     t.start()
     return {"status": "ok", "job_id": job_id, "needs_rebuild": needs_rebuild}
+
+
+@app.get("/admin/store/{handle}/identity-job/{job_id}")
+def admin_identity_job(handle: str, job_id: str, request: Request):
+    denied = _require_admin_secret(request)
+    if denied is not None:
+        return denied
+    job = _job_get(job_id)
+    if not job or job.get("handle") != handle or job.get("kind") != "identity":
+        return JSONResponse({"error": "Update not found."}, status_code=404)
+    status = job.get("status")
+    return {"status": status, "error": "Settings update failed. Contact Stella & Sage before retrying." if status == "error" else None}
 
 
 @app.post("/admin/store/{handle}/color-selections")
