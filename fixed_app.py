@@ -227,6 +227,15 @@ except Exception:
     log.exception("Could not install prospect demo routes")
 
 
+# A signed-in owner's artwork request is separate from a starter-store build.
+try:
+    from embroidery_notice import install_embroidery_notice
+
+    install_embroidery_notice(app, core)
+except Exception:
+    log.error("Could not install embroidery notice route")
+
+
 # Prospect discovery. Inert without OPENAI_API_KEY, and the nightly run stays
 # off until OUTREACH_DISCOVERY_ENABLED is set — on-demand runs still work, so
 # the brief can be tried out before it is allowed to fire by itself.
