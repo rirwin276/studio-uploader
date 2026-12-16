@@ -252,7 +252,7 @@ def _delete_product(product_id: str) -> None:
 # -----------------------------
 # Sleep a single store
 # -----------------------------
-def sleep_store(handle: str, metaobject_id: str, log: List[str]) -> None:
+def sleep_store(handle: str, metaobject_id: str, log: List[str], *, strict: bool = False) -> None:
     """
     Put one store to sleep:
     1. Delete all products tagged with handle
@@ -276,9 +276,13 @@ def sleep_store(handle: str, metaobject_id: str, log: List[str]) -> None:
                     _log(f"   ✅ Deleted product {pid}")
                 except Exception as e:
                     _log(f"   ⚠️  Failed to delete product {pid}: {e}")
+                    if strict:
+                        raise
             else:
                 _log(f"   ℹ️  Product {pid} missing tag {handle!r} — skipping")
     except Exception as e:
+        if strict:
+            raise RuntimeError("Catalog replacement could not delete every product. Rebuild was not started.") from e
         _log(f"   ⚠️  Product deletion error (non-fatal): {e}")
 
     # --- Update metaobject status ---
