@@ -145,3 +145,56 @@ def test_session_api_rejects_invalid_bodies_without_shopify_calls():
     for data in [[], {"session_id":"short"}, {"session_id":"valid-id-123", "pages":None}]:
         assert c.post("/api/activity/session",json=data,headers=headers).status_code == 400
     assert c.post("/api/activity/session",content="x"*32001,headers=headers).status_code == 413
+
+
+def visit(*pages, age=120, seconds=15, **overrides):
+    when = (datetime.now(timezone.utc) - timedelta(minutes=age)).isoformat()
+    data = body(pages=[
+        {"id": f"page-{index:05d}", "path": "/pages/request-storefront-form?email=private@example.com",
+         "active_seconds": seconds, "events": ["page_view", "conversion_v1", *events.split()]}
+        for index, events in enumerate(pages)
+    ])
+    return sessions._merge({}, data, IDENTITY, when) | overrides
+
+
+def test_reporting_counts_sessions_by_form_path_and_excludes_historical_data():
+    base = "preview_form create_opened create_started"
+    accepted = visit("guest_home build_clicked sample_clicked", base + " create_submitted create_failed",
+                     base + " create_submitted create_accepted", "preview_form create_ready",
+                     "account_form create_opened create_started")
+    now = datetime.now(timezone.utc).isoformat()
+    legacy = sessions._merge({}, body(), IDENTITY, now)
+    selected = [accepted, legacy, visit("preview_form create_opened"), visit(base, age=5),
+                visit(base + " create_submitted"), visit(base, excluded=True),
+                visit(base, suspected_bot=True), visit(base, role_unknown=True), visit(base, age=8*1440)]
+    report = sessions.summarize(selected, False)
+    counts = report["conversions"]
+    assert counts["observed"] == 4 and report["sample_size"] == 5
+    assert counts["home"] == {"guest_home": 1, "sample_clicked": 1, "build_clicked": 1}
+    assert counts["preview_form"] == {
+        "create_opened": 4, "create_started": 3, "create_submitted": 2,
+        "create_accepted": 1, "create_ready": 1, "no_start": 1, "no_submit": 0, "no_receipt": 1}
+    assert counts["account_form"]["no_submit"] == 1
+    assert counts["account_form"]["create_accepted"] == 0
+    assert counts["exit_pages"] == [("/pages/request-storefront-form", 3)]
+    assert "private@example.com" not in json.dumps(report)
+
+
+def test_shopping_milestones_include_active_visits_but_only_classify_ended_visits():
+    visits = [visit("product_viewed", "product_viewed cart_added", "checkout_clicked"),
+              visit("product_viewed cart_added", age=1), visit("product_viewed", age=1),
+              visit("product_viewed", seconds=0), visit("product_viewed"),
+              visit("cart_added", seconds=0), visit("checkout_clicked"),
+              visit("product_viewed", "cart_added checkout_clicked", visited_stores=["team"])]
+    counts = sessions.summarize(visits, True)["conversions"]
+    assert counts["observed"] == 7 and counts["inconclusive"] == 1
+    assert counts["shopping"] == {"product_viewed": 5, "cart_added": 4, "checkout_clicked": 3,
+                                  "no_cart": 1, "no_checkout_click": 1}
+    assert sessions.summarize(visits, True, handle="team")["conversions"]["observed"] == 1
+
+
+def test_new_event_names_are_allowlisted_and_sensitive_paths_collapse():
+    assert "secret" not in json.dumps(visit("create_opened private-secret-cart-id"))
+    for path in ("/checkout/token", "/cart/1234:1", "/customer_authentication/tok",
+                 "/users/secret%40example.com", "/users/secret@example.com"):
+        assert sessions._path(path) in ("/account", "/checkout", "/cart", "/")
