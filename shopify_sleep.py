@@ -207,6 +207,7 @@ def _get_products_by_tag(handle: str) -> List[Dict[str, Any]]:
         edges {
           node {
             id
+            handle
             tags
           }
         }
@@ -222,6 +223,8 @@ def _get_products_by_tag(handle: str) -> List[Dict[str, Any]]:
     while True:
         data = _shopify_graphql(q, {"query": f"tag:{handle}", "after": cursor})
         page = data.get("products") or {}
+        if not isinstance(page.get("edges"), list) or "hasNextPage" not in (page.get("pageInfo") or {}):
+            raise RuntimeError("Shopify did not return the product list.")
         for edge in (page.get("edges") or []):
             node = edge.get("node")
             if node:
@@ -229,7 +232,9 @@ def _get_products_by_tag(handle: str) -> List[Dict[str, Any]]:
         page_info = page.get("pageInfo") or {}
         if not page_info.get("hasNextPage"):
             break
-        cursor = page_info.get("endCursor")
+        if not page_info.get("endCursor") or page_info["endCursor"] == cursor:
+            raise RuntimeError("Unable to load the next product page.")
+        cursor = page_info["endCursor"]
     return products
 
 
@@ -247,12 +252,14 @@ def _delete_product(product_id: str) -> None:
     errs = res.get("userErrors") or []
     if errs:
         raise RuntimeError(f"productDelete userErrors: {json.dumps(errs, indent=2)}")
+    if res.get("deletedProductId") != product_id:
+        raise RuntimeError("Shopify did not confirm product deletion.")
 
 
 # -----------------------------
 # Sleep a single store
 # -----------------------------
-def sleep_store(handle: str, metaobject_id: str, log: List[str], *, strict: bool = False) -> None:
+def sleep_store(handle: str, metaobject_id: str, log: List[str], *, strict: bool = False) -> set:
     """
     Put one store to sleep:
     1. Delete all products tagged with handle
@@ -263,6 +270,7 @@ def sleep_store(handle: str, metaobject_id: str, log: List[str], *, strict: bool
         print(msg)
 
     _log(f"😴 Putting store {handle!r} to sleep")
+    deleted_handles = set()
 
     # --- Delete products ---
     try:
@@ -273,6 +281,8 @@ def sleep_store(handle: str, metaobject_id: str, log: List[str], *, strict: bool
             if handle in (product.get("tags") or []):
                 try:
                     _delete_product(pid)
+                    if product.get("handle"):
+                        deleted_handles.add(product["handle"])
                     _log(f"   ✅ Deleted product {pid}")
                 except Exception as e:
                     _log(f"   ⚠️  Failed to delete product {pid}: {e}")
@@ -291,6 +301,7 @@ def sleep_store(handle: str, metaobject_id: str, log: List[str], *, strict: bool
     _try_update_metaobject_field(metaobject_id, "slept_at", slept_at, log)
     _try_update_metaobject_field(metaobject_id, "is_fully_ready", "false", log)
     _log(f"   ✅ Metaobject status set to sleeping, slept_at={slept_at}")
+    return deleted_handles
 
 
 # -----------------------------
