@@ -28,7 +28,12 @@ _definition_ready = False
 _list_lock = threading.Lock()
 _list_cache = None
 BOT = re.compile(r"bot\b|crawler|spider|headless|lighthouse|pagespeed|facebookexternalhit|meta-external|preview|slurp|wget|curl|python-requests|httpx", re.I)
-EVENTS = {"page_view", "heartbeat", "create_opened", "create_started", "create_submitted", "create_accepted", "create_failed", "create_validation_failed", "sign_in_clicked"}
+FORM_STEPS = ("create_opened", "create_started", "create_submitted", "create_accepted", "create_ready")
+HOME_STEPS = ("guest_home", "sample_clicked", "build_clicked")
+SHOP_STEPS = ("product_viewed", "cart_added", "checkout_clicked")
+FORM_TYPES = ("preview_form", "account_form")
+EVENTS = {"page_view", "heartbeat", "sign_in_clicked", "create_failed", "create_validation_failed",
+          "conversion_v1", *FORM_STEPS, *HOME_STEPS, *SHOP_STEPS, *FORM_TYPES}
 
 
 def _path(raw):
@@ -38,8 +43,14 @@ def _path(raw):
     if parsed.netloc or not path.startswith("/") or path.startswith("//"):
         return "/"
     # Avoid token-bearing account / checkout URLs and cap retained path lengths.
-    if path.startswith(("/account", "/authentication", "/checkouts", "/checkout")):
-        return "/account" if path.startswith(("/account", "/authentication")) else "/checkout"
+    if path.startswith(("/account", "/authentication", "/customer_authentication")):
+        return "/account"
+    if path.startswith("/checkout"):
+        return "/checkout"
+    if path.startswith("/cart/"):
+        return "/cart"
+    if "@" in path or "%40" in path:
+        return "/"
     return path[:200]
 
 
@@ -155,6 +166,61 @@ def visible(row):
     return not any(row.get(k) for k in ("excluded", "suspected_bot", "role_unknown"))
 
 
+def conversion_counts(rows, now):
+    """Count each milestone once per session, regardless of retries or page refreshes.
+    Only versioned pages have comparable guest and shopping event coverage.
+    """
+    home = dict.fromkeys(HOME_STEPS, 0)
+    shopping = dict.fromkeys((*SHOP_STEPS, "no_cart", "no_checkout_click"), 0)
+    forms = {kind: dict.fromkeys((*FORM_STEPS, "no_start", "no_submit", "no_receipt"), 0)
+             for kind in FORM_TYPES}
+    observed = inconclusive = 0
+    exits = {}
+    for row in rows:
+        pages = [set(p.get("events", ())) for p in row.get("pages", ())
+                 if "conversion_v1" in p.get("events", ())]
+        if not pages:
+            continue
+        events = set().union(*pages)
+        if (len(row["pages"]) == 1 and not row.get("active_seconds") and
+                not events.intersection({"build_clicked", "sample_clicked", "sign_in_clicked",
+                                         "create_started", "create_submitted", "create_accepted",
+                                         "cart_added", "checkout_clicked"})):
+            # Could be a bounce, a prefetch, a bot or a closed tab. Keep it in
+            # the visitor log but separate it from the conversion sample.
+            inconclusive += 1
+            continue
+        observed += 1
+        ended = (now - cc._parse_datetime(row["last_seen_at"])).total_seconds() >= 1800
+        for event in HOME_STEPS:
+            home[event] += event in events
+        for event in SHOP_STEPS:
+            shopping[event] += event in events
+        if ended and "checkout_clicked" not in events:
+            if "cart_added" in events:
+                shopping["no_checkout_click"] += 1
+            elif "product_viewed" in events:
+                shopping["no_cart"] += 1
+        unfinished = False
+        for kind, counts in forms.items():
+            form = set().union(*(page for page in pages if kind in page))
+            for event in FORM_STEPS:
+                counts[event] += event in form
+            if ended and "create_opened" in form and "create_accepted" not in form:
+                unfinished = True
+                if "create_submitted" in form:
+                    counts["no_receipt"] += 1
+                elif "create_started" in form:
+                    counts["no_submit"] += 1
+                else:
+                    counts["no_start"] += 1
+        if unfinished:
+            path = row["exit_page"]
+            exits[path] = exits.get(path, 0) + 1
+    return {"observed": observed, "inconclusive": inconclusive, "home": home, "shopping": shopping, **forms,
+            "exit_pages": sorted(exits.items(), key=lambda p: p[1], reverse=True)}
+
+
 def summarize(rows, truncated, days=7, handle=""):
     now = datetime.now(timezone.utc)
     selected = [r for r in rows if visible(r) and cc._parse_datetime(r.get("last_seen_at"))
@@ -172,6 +238,7 @@ def summarize(rows, truncated, days=7, handle=""):
         "status": "ended" if (now - cc._parse_datetime(r["last_seen_at"])).total_seconds() >= 1800 else "recent",
     } for r in selected]
     return {"ok": True, "sessions": summaries, "funnel": funnel, "exit_pages": sorted(exits.items(), key=lambda p: p[1], reverse=True),
+            "conversions": conversion_counts(selected, now),
             "sample_size": len(selected), "scanned": len(rows), "truncated": truncated,
             "excluded_count": sum(not visible(r) for r in rows), "days": days,
             "coverage": "Latest 1,000 recorded sessions; bot filtering is heuristic. Recent sessions may still be open. Exit pages show where tracking stopped, not why."}
