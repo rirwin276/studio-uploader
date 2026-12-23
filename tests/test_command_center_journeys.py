@@ -198,3 +198,41 @@ def test_new_event_names_are_allowlisted_and_sensitive_paths_collapse():
     for path in ("/checkout/token", "/cart/1234:1", "/customer_authentication/tok",
                  "/users/secret%40example.com", "/users/secret@example.com"):
         assert sessions._path(path) in ("/account", "/checkout", "/cart", "/")
+
+
+def test_demo_paths():
+    now = datetime.now(timezone.utc)
+    then = (now - timedelta(hours=1)).isoformat()
+    def visit(*steps):
+        return {"last_seen_at": then, "pages": [
+            {"events": step.split(), "active_seconds": 33} for step in steps]}
+    browse, guided = "demo_browse", "demo_guided"
+    guest = "preview_form create_accepted preview_ready"
+    rows = [visit(browse, browse, guided, guest), visit(guided, guest + " preview_claimed"),
+            visit(guided, "account_form create_accepted", "account_ready", browse),
+            visit("paths_home", "create_opened", guided), visit("guest_home", "create_opened"),
+            dict(visit(guided), last_seen_at=now.isoformat()), dict(visit(browse), excluded=True),
+            dict(visit(guided), suspected_bot=True), visit(guided, "account_ready")]
+    result = sessions.demo_counts(rows, now)
+    assert result["direct"] == result["pending"] == 1
+    assert result["browse"] == dict(visits=1, switched=1, opened=1, accepted=1,
+                                    previews=1, stores=0, median=66, minute=1)
+    assert result["guided"]["stores"] == 2
+    assert result["guided"]["visits"] == 3
+    assert result["guided"]["median"] == 33
+
+
+def test_delayed_preview():
+    now = datetime.now(timezone.utc)
+    at = (now - timedelta(hours=24)).isoformat()
+    page = {"id": "page-original-1234", "events": ["preview_form", "create_accepted", "preview_claimed"]}
+    row = sessions._merge({}, {"pages": [page]}, IDENTITY, at)
+    assert "preview_claimed" not in row["events"]
+    claim = {"receipt_page": page["id"], "outcome": "preview_claimed"}
+    apply = sessions._preview_outcome
+    assert not apply(row, dict(claim, receipt_page="different"), IDENTITY, now.isoformat())
+    assert not apply(row, claim, IDENTITY, (now + timedelta(hours=25)).isoformat())
+    assert not apply(row, claim, dict(IDENTITY, owner=True), now.isoformat())
+    assert apply(row, claim, IDENTITY, now.isoformat())
+    assert not apply(row, claim, IDENTITY, now.isoformat())
+    assert "preview_claimed" in row["pages"][0]["events"] and row["last_seen_at"] == at
