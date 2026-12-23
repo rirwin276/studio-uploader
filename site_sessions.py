@@ -32,7 +32,7 @@ FORM_STEPS = ("create_opened", "create_started", "create_submitted", "create_acc
 HOME_STEPS = ("guest_home", "sample_clicked", "build_clicked")
 SHOP_STEPS = ("product_viewed", "cart_added", "checkout_clicked")
 FORM_TYPES = ("preview_form", "account_form")
-EVENTS = {"page_view", "heartbeat", "sign_in_clicked", "create_failed", "create_validation_failed",
+EVENTS = {"paths_home", "demo_browse", "demo_guided", "account_ready", "page_view", "heartbeat", "sign_in_clicked", "create_failed", "create_validation_failed",
           "conversion_v1", *FORM_STEPS, *HOME_STEPS, *SHOP_STEPS, *FORM_TYPES}
 
 
@@ -118,6 +118,8 @@ def _merge(previous, body, identity, now):
         if not isinstance(raw_events, list):
             raw_events = []
         page["events"] = sorted(set(page["events"]) | (set(str(e) for e in raw_events[:15]) & EVENTS))
+        if "create_accepted" in page["events"]:
+            page.setdefault("accepted_at", now)
         if item is body.get("pages", [])[-1]:
             page["last_at"] = now
             page["signed_in"] = identity["signed_in"] and not identity["role_unknown"] and not identity["owner"]
@@ -221,6 +223,81 @@ def conversion_counts(rows, now):
             "exit_pages": sorted(exits.items(), key=lambda p: p[1], reverse=True)}
 
 
+def _preview_outcome(previous, body, identity, now):
+    # Attach a delayed status to its original accepted request, never a new visit.
+    if (not previous or not visible(previous) or identity["owner"] or identity["role_unknown"]
+            or identity["bot"] or body.get("exclude") or body.get("automated")
+            or body.get("outcome") not in ("preview_ready", "preview_claimed")):
+        return False
+    for page in previous.get("pages", []):
+        if page["id"] != body.get("receipt_page"):
+            continue
+        events = set(page["events"])
+        at = cc._parse_datetime(page.get("accepted_at"))
+        if (not {"create_accepted", "preview_form"} <= events or not at or
+                not 0 <= (cc._parse_datetime(now) - at).total_seconds() <= 48 * 3600):
+            return False
+        if body["outcome"] in events:
+            return False
+        events.add(body["outcome"])
+        page["events"] = sorted(events)
+        previous["events"] = sorted(set(previous["events"]) | events)
+        return True
+    return False
+
+
+def demo_counts(rows, now):
+    """Attribute once, by first demo before setup. Compare only ended sessions."""
+    from statistics import median
+    paths = {name: dict(visits=0, switched=0, opened=0, accepted=0, previews=0,
+                        stores=0, seconds=[], minute=0) for name in ("browse", "guided")}
+    direct = pending = 0
+    for row in rows:
+        if not visible(row) or row.get("pages_truncated"):
+            continue
+        path = None
+        opened = switched = accepted = preview = store = account = landing = False
+        seconds = 0
+        for page in row.get("pages", []):
+            events = set(page["events"])
+            landing |= "paths_home" in events
+            route = "browse" if "demo_browse" in events else "guided" if "demo_guided" in events else None
+            if route and not opened:
+                path = path or route
+                switched |= route != path
+                if not switched:
+                    seconds += page.get("active_seconds", 0)
+            opened |= bool(events.intersection(FORM_STEPS[:4]))
+            if "create_accepted" in events:
+                accepted = True
+                if "preview_form" in events:
+                    preview |= bool(events & {"preview_ready", "preview_claimed"})
+                    store |= "preview_claimed" in events
+                account |= "account_form" in events
+            store |= account and "account_ready" in events
+        if not path and not (landing and opened):
+            continue
+        if (now - cc._parse_datetime(row["last_seen_at"])).total_seconds() < 1800:
+            pending += 1
+            continue
+        if not path:
+            direct += 1
+            continue
+        group = paths[path]
+        group["visits"] += 1
+        group["switched"] += switched
+        group["opened"] += opened
+        group["accepted"] += accepted
+        group["previews"] += preview
+        group["stores"] += store
+        group["seconds"].append(seconds)
+        group["minute"] += seconds >= 60
+    for group in paths.values():
+        times = group.pop("seconds")
+        group["median"] = round(median(times), 1) if times else None
+    return dict(paths, direct=direct, pending=pending)
+
+
 def summarize(rows, truncated, days=7, handle=""):
     now = datetime.now(timezone.utc)
     selected = [r for r in rows if visible(r) and cc._parse_datetime(r.get("last_seen_at"))
@@ -238,6 +315,7 @@ def summarize(rows, truncated, days=7, handle=""):
         "status": "ended" if (now - cc._parse_datetime(r["last_seen_at"])).total_seconds() >= 1800 else "recent",
     } for r in selected]
     return {"ok": True, "sessions": summaries, "funnel": funnel, "exit_pages": sorted(exits.items(), key=lambda p: p[1], reverse=True),
+            "demo_paths": demo_counts(selected, now),
             "conversions": conversion_counts(selected, now),
             "sample_size": len(selected), "scanned": len(rows), "truncated": truncated,
             "excluded_count": sum(not visible(r) for r in rows), "days": days,
@@ -269,6 +347,10 @@ def install_session_routes(app, core):
             with _locks[int(key[:4], 16) % len(_locks)]:
                 _ensure(core)
                 previous = _read(core, key)
+                if "outcome" in body:
+                    if _preview_outcome(previous, body, identity, cc._utc_now()):
+                        _write(core, key, previous)
+                    return {"ok": True}
                 row = _merge(previous, body, identity, cc._utc_now())
                 if not previous and (row["excluded"] or row["suspected_bot"]):
                     return {"ok": True, "excluded": True}
