@@ -93,6 +93,74 @@ def _denied(core, request):
         return JSONResponse({"ok": False, "error": "super-admin access required"}, status_code=403)
 
 
+# Keep expensive file pagination separate from sales, storefronts and checkout.
+_storage_lock = threading.Lock()
+_storage_state = {}
+_storage_next = 0.0
+
+def _measure_files(query):
+    import datetime
+    import os
+    seen, cursors = set(), set()
+    total = unknown = personalized = 0
+    after = None
+    while True:
+        page = query("""query Storage($after:String){
+          files(first:100,after:$after,sortKey:ID){
+            nodes{id
+              ... on MediaImage{image{url} originalSource{fileSize}}
+              ... on GenericFile{originalFileSize}
+              ... on Video{originalSource{fileSize}}
+              ... on Model3d{originalSource{filesize}}
+            } pageInfo{hasNextPage endCursor}
+          }}""", {"after":after})["files"]
+        for item in page["nodes"]:
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            src = item.get("originalSource") or {}
+            size = item.get("originalFileSize", src.get("fileSize", src.get("filesize")))
+            if size is None:
+                unknown += 1
+            else:
+                total += int(size)
+            if "_personalize_" in ((item.get("image") or {}).get("url") or ""):
+                personalized += 1
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+        if not after or after in cursors:
+            raise RuntimeError("Incomplete file scan")
+        cursors.add(after)
+        time.sleep(0.65)
+    return dict(bytes=total, files=len(seen), unknown=unknown,
+                personalized=personalized, limit_gb=int(os.getenv("SHOPIFY_STORAGE_GB","100")),
+                measured_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+
+def _storage(core):
+    global _storage_next
+    def build():
+        global _storage_next
+        try:
+            result = _measure_files(core._shopify_graphql)
+            delay = 21600
+        except Exception:
+            core.log.warning("Storage scan incomplete")
+            result, delay = {"failed":True}, 900
+        with _storage_lock:
+            _storage_state.update(result, scanning=False, failed=result.get("failed",False))
+            _storage_next = time.monotonic()+delay
+    with _storage_lock:
+        if not _storage_state.get("scanning") and time.monotonic() >= _storage_next:
+            _storage_state["scanning"] = True
+            try:
+                threading.Thread(target=build, daemon=True, name="storage-inventory").start()
+            except RuntimeError:
+                _storage_state.update(scanning=False, failed=True)
+                _storage_next = time.monotonic()+900
+        return dict(_storage_state)
+
+
 def install_fast_routes(app, core):
     @app.get("/admin/command-center/index")
     def index(request: Request, refresh: bool = False):
@@ -109,7 +177,7 @@ def install_fast_routes(app, core):
             for row in rows:
                 row["created_at"] = row.get("created_at") or by_handle.get(row["handle"], {}).get("created_at")
             rows.sort(key=lambda s: (s.get("last_engagement_at") or "", s.get("created_at") or ""), reverse=True)
-            return {"ok": True, "stores": rows, "highlights": (snapshot or {}).get("highlights", {}),
+            return {"ok": True, "storage": _storage(core), "stores": rows, "highlights": (snapshot or {}).get("highlights", {}),
                     "generated_at": (snapshot or {}).get("generated_at"), "refreshing": _running,
                     "metrics_ready": bool(snapshot), "stale": cc._cache_get() is None,
                     "refresh_failed": _last_error, "data_quality": (snapshot or {}).get("data_quality", {})}
