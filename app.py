@@ -5976,12 +5976,21 @@ async def admin_store_delete_product(handle: str, product_id: str, request: Requ
     """
 
     try:
+        from artwork_guard import preflight
+        import shopify_deprovision as cleanup
+        artwork = cleanup.get_file_gids_for_urls(cleanup.get_product_print_file_urls(product_gid))
+        preflight(_shopify_graphql, handle, {product_gid}, artwork)
         data = _shopify_graphql(mutation, {"id": product_gid})
         result = (data.get("productDelete") or {})
         errs = result.get("userErrors") or []
         if errs:
             raise RuntimeError(f"productDelete userErrors: {json.dumps(errs)}")
-        deleted_id = result.get("deletedProductId", product_gid)
+        deleted_id = result.get("deletedProductId")
+        if deleted_id != product_gid:
+            raise RuntimeError("Product deletion not confirmed")
+        if artwork:
+            preflight(_shopify_graphql, handle, set(), artwork)
+            cleanup.delete_files(sorted(artwork))
         return {"ok": True, "deleted_id": deleted_id}
     except RuntimeError as e:
         return JSONResponse({"error": str(e)}, status_code=502)

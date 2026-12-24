@@ -645,6 +645,9 @@ class DeprovisionIncomplete(RuntimeError):
     """Some part of the nuke did not happen. The store is still partly there."""
 
 
+from artwork_guard import preflight
+
+
 def deprovision(handle: str, log: List[str]) -> List[str]:
     """
     Nuke a store — make it look like it never existed.
@@ -719,6 +722,9 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
         # The filename scan is essential for retries: after a partial cleanup,
         # the product/metafield may already be gone while its file remains.
         product_file_gids.update(get_store_named_file_gids(handle))
+        preflight(shopify_graphql, handle, {p["id"] for p in safe_products},
+                  product_file_gids | {g for g in (logo_gid, secondary_logo_gid) if g},
+                  collection_gid, removing_store=True)
         _log(
             f"   Found {len(safe_products)} product(s), "
             f"{len(print_file_urls)} referenced print URL(s), and "
