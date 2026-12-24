@@ -31,18 +31,30 @@ def complete(node):
             complete(child)
 
 
+# Owner verified these specific legacy lines. Never exempt an actual file or product match.
+RESOLVED_LEGACY = frozenset("""
+6726507561210 6726576963834 6727029129466 6727151190266
+6727154696442 6727161807098 6727164625146 6727210959098
+6729236513018 6729240707322 6729241755898 6738182471930
+6745625264378 6807722918138 6807740809466 6974844305658
+""".split())
+
+
 def check_orders(api, targets, matches):
     scopes = api("{currentAppInstallation{accessScopes{handle}}}", {})["currentAppInstallation"]["accessScopes"]
     if "read_all_orders" not in {s["handle"] for s in scopes}:
         raise RuntimeError("Full order visibility required")
     for row in pages(api, "orders", """
-      id cancelledAt displayFulfillmentStatus customAttributes{value}
-      lineItems(first:50){nodes{product{id} customAttributes{value}} pageInfo{hasNextPage}}
+      id legacyResourceId cancelledAt displayFulfillmentStatus customAttributes{value}
+      metafields(first:20){nodes{value} pageInfo{hasNextPage}}
+      lineItems(first:25){nodes{product{id} customAttributes{value}} pageInfo{hasNextPage}}
     """):
         if row["cancelledAt"] or row["displayFulfillmentStatus"] == "FULFILLED":
             continue
         complete(row)
         for line in row["lineItems"]["nodes"]:
+            if not line["product"] and str(row.get("legacyResourceId")) in RESOLVED_LEGACY:
+                continue
             if not line["product"] or line["product"]["id"] in targets:
                 raise RuntimeError("Pending or unresolved order line")
         if matches(row):
