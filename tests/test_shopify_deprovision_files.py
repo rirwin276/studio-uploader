@@ -74,6 +74,7 @@ def test_reads_every_variant_page_before_product_deletion(deprovision, monkeypat
 
 
 def _wire_store(monkeypatch, module):
+    monkeypatch.setattr(module, "preflight", lambda *a, **kw: None)
     events = []
     monkeypatch.setattr(module, "get_metaobject_by_handle", lambda _handle: {
         "id": "gid://shopify/Metaobject/1",
@@ -212,3 +213,25 @@ def test_file_delete_other_error_not_ignored(deprovision, monkeypatch):
     })
     with pytest.raises(RuntimeError, match="Access denied"):
         deprovision.delete_files(["gid://shopify/MediaImage/1"])
+
+def test_guard_failure_precedes_any_mutation(deprovision, monkeypatch):
+    events = _wire_store(monkeypatch, deprovision)
+    def blocked(*args, **kwargs):
+        raise RuntimeError("Shared")
+    monkeypatch.setattr(deprovision,"preflight",blocked)
+    assert deprovision.deprovision("sample", [])
+    assert events == []
+
+
+def test_pending_order_and_incomplete_reads_block():
+    from artwork_guard import check_orders, complete
+    with pytest.raises(RuntimeError):
+        complete({"media":{"pageInfo":{"hasNextPage":True}}})
+    def api(q, v):
+        if "accessScopes" in q:
+            return {"currentAppInstallation":{"accessScopes":[{"handle":"read_all_orders"}]}}
+        row = {"cancelledAt":None,"displayFulfillmentStatus":"PARTIALLY_FULFILLED",
+               "lineItems":{"nodes":[{"product":{"id":"p"}}],"pageInfo":{"hasNextPage":False}}}
+        return {"orders":{"nodes":[row],"pageInfo":{"hasNextPage":False}}}
+    with pytest.raises(RuntimeError, match="Pending"):
+        check_orders(api, {"p"}, lambda row: False)
