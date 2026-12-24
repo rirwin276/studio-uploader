@@ -235,3 +235,25 @@ def test_pending_order_and_incomplete_reads_block():
         return {"orders":{"nodes":[row],"pageInfo":{"hasNextPage":False}}}
     with pytest.raises(RuntimeError, match="Pending"):
         check_orders(api, {"p"}, lambda row: False)
+
+
+def test_legacy_id_never_overrides_a_real_match():
+    from artwork_guard import check_orders, RESOLVED_LEGACY
+    assert len(RESOLVED_LEGACY) == 16
+    line = {"product":None}
+    row = {"legacyResourceId":"6726507561210","cancelledAt":None,"displayFulfillmentStatus":"UNFULFILLED",
+           "lineItems":{"nodes":[line],"pageInfo":{"hasNextPage":False}}}
+    def api(q, v):
+        if "accessScopes" in q:
+            return {"currentAppInstallation":{"accessScopes":[{"handle":"read_all_orders"}]}}
+        return {"orders":{"nodes":[row],"pageInfo":{"hasNextPage":False}}}
+    check_orders(api, {"p"}, lambda row: False)
+    with pytest.raises(RuntimeError):
+        check_orders(api, {"p"}, lambda row: True)
+    line["product"]={"id":"p"}
+    with pytest.raises(RuntimeError):
+        check_orders(api, {"p"}, lambda row: False)
+    line["product"]=None
+    row["legacyResourceId"]="6743010345210"
+    with pytest.raises(RuntimeError):
+        check_orders(api, {"p"}, lambda row: False)
