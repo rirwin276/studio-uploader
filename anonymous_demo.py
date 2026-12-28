@@ -251,20 +251,28 @@ def _unique_handle(core: Any, name: str) -> str:
     raise RuntimeError("Unable to reserve a unique demo store name")
 
 
-async def _save_logo_session(core: Any, upload: UploadFile, handle: str) -> str:
+async def _save_logo_session(core: Any, upload: UploadFile, handle: str, reviewed_session: str = "") -> str:
     raw = await core._read_upload_limited(upload, core.MAX_UPLOAD_BYTES)
     if not raw:
         raise ValueError("Logo upload was empty")
-    image = core._pil_open_safe(raw).convert("RGBA")
+    from starlette.concurrency import run_in_threadpool
+    vector = core._vector_for(reviewed_session, raw) if reviewed_session else None
+    image = await run_in_threadpool(lambda: core._pil_open_safe(raw).convert("RGBA"))
     session_id = f"anonymous-{handle}-{uuid.uuid4().hex[:12]}"
     paths = core._paths(session_id)
-    core._save_png(image, paths["orig_master"])
-    core._build_original_assets(session_id)
-    core._write_active_files(session_id, "original")
+    def prepare():
+        paths["orig_master"].parent.mkdir(parents=True, exist_ok=True)
+        image.save(paths["orig_master"], "PNG", compress_level=3)
+        core._build_original_assets(session_id)
+        core._write_active_files(session_id, "original")
+        if vector:
+            core._remember_vector(session_id, vector, paths["curr"].read_bytes())
+    await run_in_threadpool(prepare)
     core._sess_set(
         session_id,
         status="uploaded",
         stage="uploaded",
+        is_svg=bool(vector),
         created_at=time.time(),
         quality_flags=[],
         finalized=False,
@@ -517,6 +525,7 @@ def install_anonymous_demo_routes(app: Any, core: Any) -> bool:
         email: str = Form(""),
         website: str = Form(""),
         storefront_logo_file: UploadFile = File(...),
+        reviewed_session: str = Form(""),
     ):
         if not enabled():
             return JSONResponse({"error": "Try-before-signup is not available"}, status_code=404)
@@ -554,7 +563,7 @@ def install_anonymous_demo_routes(app: Any, core: Any) -> bool:
 
         try:
             handle = _unique_handle(core, name)
-            session_id = await _save_logo_session(core, storefront_logo_file, handle)
+            session_id = await _save_logo_session(core, storefront_logo_file, handle, reviewed_session)
             token = _make_token(handle)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
