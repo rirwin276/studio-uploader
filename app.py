@@ -1084,7 +1084,7 @@ def _save_editable_copy(handle, sid):
             raise ValueError("Unexpected vector file")
         saved = requests.post(PRINTFUL_AUTOMATION_URL + "/editor/logo-library/add",
             json={"secret": EDITOR_SECRET, "shop_handle": handle,
-                  "url": url, "filename": "store-logo-editable.svg"},
+                  "url": url, "filename": "store-logo-editable.svg", "creation_vector": True},
             allow_redirects=False, timeout=(4, 20))
         saved.raise_for_status()
         if saved.json().get("status") != "ok":
