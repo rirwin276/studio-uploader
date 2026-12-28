@@ -8,6 +8,7 @@ import uuid
 import time
 import secrets
 import threading
+from starlette.concurrency import run_in_threadpool
 import subprocess
 from datetime import datetime, timezone, timedelta
 from io import BytesIO
@@ -1037,6 +1038,73 @@ def session_info(session_id: str):
     }
 
 
+# Hold the original only until the reviewed logo is provisioned. Never serve
+# untrusted SVGs from the uploader or use them in place of the print master.
+from collections import OrderedDict
+import hashlib
+_vector_sources = OrderedDict()
+_vector_lock = threading.Lock()
+
+
+def _remember_vector(sid, data, png):
+    if len(data) > 2 * 1024 * 1024:
+        return
+    with _vector_lock:
+        now = time.monotonic()
+        while _vector_sources and (len(_vector_sources) >= 16 or
+                                   next(iter(_vector_sources.values()))[0] < now):
+            _vector_sources.popitem(last=False)
+        _vector_sources[sid] = (now + 3600, hashlib.sha256(png).digest(), data)
+
+
+def _vector_for(sid, png):
+    with _vector_lock:
+        item = _vector_sources.get(sid)
+    if item and item[0] >= time.monotonic() and item[1] == hashlib.sha256(png).digest():
+        return item[2]
+
+
+def _save_editable_copy(handle, sid):
+    try:
+        with _vector_lock:
+            if sid not in _vector_sources:
+                return
+        data = _vector_for(sid, _paths(sid)["curr"].read_bytes())
+        if not data or not handle:
+            return
+        # Reuse the library's own normalization and GenericFile upload.
+        response = requests.post(
+            PRINTFUL_AUTOMATION_URL + "/pro-builder-assets/designs/store-svg",
+            params={"secret": EDITOR_SECRET},
+            files={"file": ("store-logo-editable.svg", data, "image/svg+xml")},
+            allow_redirects=False, timeout=(4, 45))
+        response.raise_for_status()
+        url = response.json()["svg_url"]
+        if not url.startswith("https://cdn.shopify.com/") or not url.split("?")[0].lower().endswith(".svg"):
+            raise ValueError("Unexpected vector file")
+        saved = requests.post(PRINTFUL_AUTOMATION_URL + "/editor/logo-library/add",
+            json={"secret": EDITOR_SECRET, "shop_handle": handle,
+                  "url": url, "filename": "store-logo-editable.svg"},
+            allow_redirects=False, timeout=(4, 20))
+        saved.raise_for_status()
+        if saved.json().get("status") != "ok":
+            raise ValueError("Library unavailable")
+        with _vector_lock:
+            _vector_sources.pop(sid, None)
+    except Exception as exc:
+        print("[logo] Editable copy unavailable", type(exc).__name__, flush=True)
+
+
+def _prepare_upload(data, is_svg, sid):
+    img = _svg_open_safe(data) if is_svg else _pil_open_safe(data)
+    paths = _paths(sid)
+    paths["orig_master"].parent.mkdir(parents=True, exist_ok=True)
+    img.save(paths["orig_master"], "PNG", compress_level=3)
+    _build_original_assets(sid)
+    if is_svg:
+        _remember_vector(sid, data, paths["orig_curr"].read_bytes())
+
+
 @app.post("/upload")
 async def upload_image(file: UploadFile = File(...)):
     try:
@@ -1049,19 +1117,14 @@ async def upload_image(file: UploadFile = File(...)):
     is_svg = _is_svg_data(data) or (file.content_type or "").lower() == "image/svg+xml"
 
     try:
-        img = _svg_open_safe(data) if is_svg else _pil_open_safe(data)
+        session_id = str(uuid.uuid4())
+        await run_in_threadpool(_prepare_upload, data, is_svg, session_id)
     except ValueError as e:
         if str(e) == "too_many_pixels":
             return JSONResponse({"error": "Image resolution too large. Please upload a smaller image."}, status_code=413)
         return JSONResponse({"error": "Unsupported image. Please upload an SVG, PNG, JPG, or WebP."}, status_code=400)
     except Exception:
         return JSONResponse({"error": "Unsupported image. Please upload an SVG, PNG, JPG, or WebP."}, status_code=400)
-
-    session_id = str(uuid.uuid4())
-    p = _paths(session_id)
-
-    _save_png(img, p["orig_master"])
-    _build_original_assets(session_id)
 
     _sess_set(
         session_id,
@@ -1423,6 +1486,11 @@ def _run_shopify_provision_job(
                 stderr=stderr[-12000:],
             )
             return
+
+        # Do not block build acceptance, email delivery or store readiness.
+        if _sess_get(main_session_id).get("is_svg"):
+            threading.Thread(target=_save_editable_copy,
+                             args=(storefront_handle.strip(), main_session_id), daemon=True).start()
 
         # Use the long-lived uploader process. The provisioner exits immediately.
         try:
