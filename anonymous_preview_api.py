@@ -12,7 +12,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 import anonymous_demo as demo
-from product_visibility import is_incomplete, initial_build_pending
+from product_visibility import is_incomplete, initial_build_pending, can_delete
 import outreach_tracking
 
 MARKER = "ss-anonymous-demo"
@@ -234,9 +234,13 @@ def install(app, core):
         if not product:
             raise HTTPException(403, "Product is outside this preview")
         if body.get("action") == "delete":
-            mutate(core, """mutation PreviewDelete($input: ProductDeleteInput!) {
+            if not can_delete(core._shopify_graphql, product["id"], handle):
+                raise HTTPException(403, "Product is outside this preview or shared")
+            deleted = mutate(core, """mutation PreviewDelete($input: ProductDeleteInput!) {
               productDelete(input: $input) { deletedProductId userErrors { message } }
             }""", {"input": {"id": product["id"]}}, "productDelete")
+            if deleted.get("deletedProductId") != product["id"]:
+                raise HTTPException(502, "Shopify did not confirm product deletion")
         elif body.get("action") in {"hide", "show"}:
             tags = [t for t in product["tags"] if t != HIDDEN]
             if body["action"] == "hide":

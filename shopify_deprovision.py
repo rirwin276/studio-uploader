@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import os
+import re
+from product_visibility import exclusively_owned
 import json
 import time
 import argparse
@@ -95,7 +97,7 @@ def get_metaobject_by_handle(handle: str) -> Optional[Dict[str, Any]]:
     }
     """
     data = shopify_graphql(q, {"handle": {"type": METAOBJECT_TYPE, "handle": handle}})
-    return data.get("metaobjectByHandle")
+    return data["metaobjectByHandle"]
 
 
 def _metaobject_field(metaobject: Dict[str, Any], key: str) -> Optional[str]:
@@ -170,6 +172,10 @@ def get_products_by_tag(handle: str) -> List[Dict[str, Any]]:
           node {
             id
             tags
+            collections(first:10) {
+              nodes { handle templateSuffix }
+              pageInfo { hasNextPage }
+            }
           }
         }
         pageInfo {
@@ -180,23 +186,11 @@ def get_products_by_tag(handle: str) -> List[Dict[str, Any]]:
     }
     """
     products = []
-    cursor = None
-    search_query = f"tag:{handle}"
-
-    while True:
-        data = shopify_graphql(q, {"query": search_query, "after": cursor})
-        page = data.get("products") or {}
-        edges = page.get("edges") or []
-        for edge in edges:
-            node = edge.get("node")
-            if node:
-                products.append(node)
-
-        page_info = page.get("pageInfo") or {}
-        if not page_info.get("hasNextPage"):
-            break
-        cursor = page_info.get("endCursor")
-
+    for node in _tagged_nodes(q, "products", handle):
+        if handle in node["tags"]:
+            if not exclusively_owned(node, handle):
+                raise RuntimeError("Cannot confirm exclusive ownership of a tagged product")
+            products.append(node)
     return products
 
 
@@ -456,6 +450,8 @@ def delete_product(product_id: str) -> None:
     errs = res.get("userErrors") or []
     if errs:
         raise RuntimeError(f"productDelete userErrors: {json.dumps(errs, indent=2)}")
+    if res.get("deletedProductId") != product_id:
+        raise RuntimeError("Unconfirmed productDelete")
 
 
 # -----------------------------
@@ -475,11 +471,34 @@ def delete_collection(collection_id: str) -> None:
     errs = res.get("userErrors") or []
     if errs:
         raise RuntimeError(f"collectionDelete userErrors: {json.dumps(errs, indent=2)}")
+    if res.get("deletedCollectionId") != collection_id:
+        raise RuntimeError("Unconfirmed collectionDelete")
 
 
 # -----------------------------
 # Customer tag operations (paginated)
 # -----------------------------
+def _tagged_nodes(query, connection, tag):
+    cursor = None
+    seen = set()
+    while True:
+        data = shopify_graphql(query, {"query": "tag:" + json.dumps(tag), "after": cursor})
+        page = data[connection]
+        for edge in page["edges"]:
+            node = edge["node"]
+            if not node["id"] or not isinstance(node["tags"], list):
+                raise RuntimeError("Incomplete tag search")
+            if any(t.casefold() == tag.casefold() for t in node["tags"]):
+                yield node
+        info = page["pageInfo"]
+        if info["hasNextPage"] is False:
+            return
+        cursor = info.get("endCursor")
+        if not cursor or cursor in seen:
+            raise RuntimeError("Incomplete tag pagination")
+        seen.add(cursor)
+
+
 def get_customers_with_tag(tag: str) -> List[Dict[str, Any]]:
     """
     Return all customers who have the given tag.
@@ -501,25 +520,7 @@ def get_customers_with_tag(tag: str) -> List[Dict[str, Any]]:
       }
     }
     """
-    customers = []
-    cursor = None
-    search_query = f"tag:{tag}"
-
-    while True:
-        data = shopify_graphql(q, {"query": search_query, "after": cursor})
-        page = data.get("customers") or {}
-        edges = page.get("edges") or []
-        for edge in edges:
-            node = edge.get("node")
-            if node:
-                customers.append(node)
-
-        page_info = page.get("pageInfo") or {}
-        if not page_info.get("hasNextPage"):
-            break
-        cursor = page_info.get("endCursor")
-
-    return customers
+    return list(_tagged_nodes(q, "customers", tag))
 
 
 def customer_remove_tags(customer_gid: str, tags_to_remove: List[str]) -> None:
@@ -536,30 +537,27 @@ def customer_remove_tags(customer_gid: str, tags_to_remove: List[str]) -> None:
     }
     """
     data = shopify_graphql(q_get, {"id": customer_gid})
-    cust = data.get("customer")
-    if not cust:
+    cust = data["customer"]
+    if cust is None:
         return
-
-    existing = cust.get("tags") or []
-    tags_to_remove_set = set(tags_to_remove)
-    new_tags = [t for t in existing if t not in tags_to_remove_set]
-
-    if len(new_tags) == len(existing):
-        # Nothing to remove
+    if cust["id"] != customer_gid:
+        raise RuntimeError("Unexpected customer response")
+    targets = set(tags_to_remove)
+    remove = [t for t in cust["tags"] if t.casefold() in targets]
+    if not remove:
         return
-
-    q_update = """
-    mutation customerUpdate($input: CustomerInput!) {
-      customerUpdate(input: $input) {
-        customer { id tags }
-        userErrors { field message }
+    result = shopify_graphql("""
+      mutation RemoveAccess($id:ID!, $tags:[String!]!) {
+        tagsRemove(id:$id, tags:$tags) {
+          node { id ... on Customer { tags } }
+          userErrors { field message }
+        }
       }
-    }
-    """
-    res = shopify_graphql(q_update, {"input": {"id": customer_gid, "tags": new_tags}})
-    errs = (res.get("customerUpdate") or {}).get("userErrors") or []
-    if errs:
-        raise RuntimeError(f"customerUpdate userErrors: {json.dumps(errs, indent=2)}")
+    """, {"id": customer_gid, "tags": remove})["tagsRemove"]
+    node = result.get("node") or {}
+    if (result["userErrors"] or node.get("id") != customer_gid
+            or any(t.casefold() in targets for t in node["tags"])):
+        raise RuntimeError("Shopify did not confirm access removal")
 
 
 # -----------------------------
@@ -579,6 +577,8 @@ def delete_metaobject(metaobject_id: str) -> None:
     errs = res.get("userErrors") or []
     if errs:
         raise RuntimeError(f"metaobjectDelete userErrors: {json.dumps(errs, indent=2)}")
+    if res.get("deletedId") != metaobject_id:
+        raise RuntimeError("Unconfirmed metaobjectDelete")
 
 
 # -----------------------------
@@ -672,6 +672,8 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
 
     _log(f"💣 Starting deprovision for handle: {handle!r}")
 
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,254}", handle):
+        return ["Invalid store handle"]
     admin_tag = f"storefront-admin--{handle}"
     member_tag = f"storefront-member--{handle}"
 
@@ -687,6 +689,8 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
         logo_gid = None
         secondary_logo_gid = None
     else:
+        if metaobject.get("handle", handle) != handle:
+            return ["Store identity mismatch"]
         metaobject_id = metaobject["id"]
         _log(f"✅ Metaobject found: {metaobject_id}")
 
@@ -707,6 +711,19 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
     # ------------------------------------------------------------------
     _log(f"🔍 Step 3: Inventorying products and generated files for {handle!r}")
     try:
+        if collection_gid:
+            current = shopify_graphql("query($id:ID!){collection(id:$id){id handle}}",
+                                      {"id": collection_gid})["collection"]
+            if current is None:  # Retry after a successful collection delete.
+                collection_gid = None
+            elif current["id"] != collection_gid or current["handle"] != handle:
+                raise RuntimeError("Store collection identity mismatch")
+        if not collection_gid:
+            found = shopify_graphql(
+                "query($h:String!){collectionByIdentifier(identifier:{handle:$h}){id}}",
+                {"h": handle})["collectionByIdentifier"]
+            if found is not None:
+                raise RuntimeError("Unverified collection for this handle. Check ownership before cleanup.")
         tagged_products = get_products_by_tag(handle)
         safe_products = [
             product for product in tagged_products
@@ -785,8 +802,11 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
     # ------------------------------------------------------------------
     _log(f"👥 Step 6: Stripping tags {admin_tag!r} and {member_tag!r} from all customers")
 
-    tags_to_strip = [admin_tag, member_tag]
-    # Collect unique customer IDs from both tag searches
+    tags_to_strip = [admin_tag, member_tag, f"b2b-admin-{handle}"]
+    # b2b-admin-X always denotes admin of X, never membership in admin-X.
+    if not handle.startswith("admin-"):
+        tags_to_strip.append(f"b2b-{handle}")
+    # Finish pagination before changing the search results.
     tagged_customers: Dict[str, Dict[str, Any]] = {}
     for search_tag in tags_to_strip:
         _log(f"   Searching for customers with tag: {search_tag!r}")
@@ -799,6 +819,8 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
             _log(f"⚠️  Step 6 tag search error ({search_tag!r}): {e}")
             _failed("customer-tag-search", f"{search_tag} {e}")
 
+    if failures:
+        return failures
     _log(f"   Total unique customers to untag: {len(tagged_customers)}")
     for cid, cust in tagged_customers.items():
         try:
@@ -809,6 +831,18 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
             _failed("customer-untag", f"{cid} {e}")
 
     # ------------------------------------------------------------------
+    if failures:
+        return failures
+    try:
+        # Catch joins during cleanup. Recheck IDs directly if the search
+        # index still lists a customer whose access was already removed.
+        remaining = {c["id"] for tag in tags_to_strip for c in get_customers_with_tag(tag)}
+        for cid in remaining:
+            customer_remove_tags(cid, tags_to_strip)
+    except Exception as exc:
+        _failed("customer-verify", exc)
+        return failures
+
     # Step 7: Delete logo files
     # ------------------------------------------------------------------
     file_gids_to_delete = [g for g in [logo_gid, secondary_logo_gid] if g]

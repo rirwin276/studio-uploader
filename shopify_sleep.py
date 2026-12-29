@@ -201,6 +201,7 @@ def _store_has_recent_orders(handle: str, days: int) -> bool:
 # Product deletion (paginated)
 # -----------------------------
 def _get_products_by_tag(handle: str) -> List[Dict[str, Any]]:
+    from product_visibility import exclusively_owned
     q = """
     query getProductsByTag($query: String!, $after: String) {
       products(first: 50, query: $query, after: $after) {
@@ -209,6 +210,10 @@ def _get_products_by_tag(handle: str) -> List[Dict[str, Any]]:
             id
             handle
             tags
+            collections(first:10) {
+              nodes { handle templateSuffix }
+              pageInfo { hasNextPage }
+            }
           }
         }
         pageInfo {
@@ -228,6 +233,8 @@ def _get_products_by_tag(handle: str) -> List[Dict[str, Any]]:
         for edge in (page.get("edges") or []):
             node = edge.get("node")
             if node:
+                if handle in node["tags"] and not exclusively_owned(node, handle):
+                    raise RuntimeError("Cannot confirm exclusive ownership of a tagged product")
                 products.append(node)
         page_info = page.get("pageInfo") or {}
         if not page_info.get("hasNextPage"):
@@ -286,14 +293,13 @@ def sleep_store(handle: str, metaobject_id: str, log: List[str], *, strict: bool
                     _log(f"   ✅ Deleted product {pid}")
                 except Exception as e:
                     _log(f"   ⚠️  Failed to delete product {pid}: {e}")
-                    if strict:
-                        raise
+                    raise
             else:
                 _log(f"   ℹ️  Product {pid} missing tag {handle!r} — skipping")
     except Exception as e:
         if strict:
             raise RuntimeError("Catalog replacement could not delete every product. Rebuild was not started.") from e
-        _log(f"   ⚠️  Product deletion error (non-fatal): {e}")
+        raise RuntimeError("Store sleep paused because product deletion was incomplete.") from e
 
     # --- Update metaobject status ---
     slept_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")

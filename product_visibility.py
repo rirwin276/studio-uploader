@@ -20,3 +20,40 @@ def initial_build_pending(fields, state=None):
         return False
     return (str(fields.get("status") or "").strip().lower() == "building"
             or (state or {}).get("status") in {"anonymous_building", "queued", "building", "provisioned"})
+
+def belongs_to_store(product, handle):
+    """Shopify tag search can also return products of similarly named stores."""
+    tags = product.get("tags") or ()
+    if not handle or handle not in tags:
+        return False
+    for tag in tags:
+        for prefix in ("custom-build--", "store:"):
+            if tag.startswith(prefix) and tag[len(prefix):] != handle:
+                return False
+    return True
+
+
+def exclusively_owned(product, handle):
+    if not belongs_to_store(product, handle):
+        return False
+    groups = product.get("collections") or {}
+    if (groups.get("pageInfo") or {}).get("hasNextPage") is not False:
+        return False
+    if not isinstance(groups.get("nodes"), list):
+        return False
+    private = {c["handle"] for c in groups["nodes"] if c["templateSuffix"] == "private-store"}
+    if private:
+        return private == {handle}
+    # Drafts may not have joined a collection yet. Require a store marker
+    # before treating a generic product tag as proof of ownership.
+    return any(tag in product["tags"] for tag in ("custom-build--" + handle, "store:" + handle))
+
+
+def can_delete(graphql, product_gid, handle):
+    result = graphql("""query ProductOwnership($id:ID!){
+      product(id:$id){id tags collections(first:50){
+        nodes { handle templateSuffix } pageInfo {hasNextPage}
+      }}
+    }""", {"id": product_gid})
+    product = result.get("product") or {}
+    return product.get("id") == product_gid and exclusively_owned(product, handle)

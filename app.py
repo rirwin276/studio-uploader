@@ -22,7 +22,7 @@ import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from fastapi import FastAPI, UploadFile, File, Query, Request, Form
-from product_visibility import is_incomplete, can_show, initial_build_pending
+from product_visibility import is_incomplete, can_show, initial_build_pending, belongs_to_store, can_delete
 from fastapi.responses import JSONResponse, Response, HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
@@ -263,48 +263,23 @@ def _normalize_customer_id(customer_id: str) -> str:
     return (customer_id or "").strip().split("/")[-1]
 
 
-def _customer_remove_tag(customer_gid: str, tag: str) -> None:
-    """Remove a single tag from a customer (merge-safe)."""
-    existing = _get_customer_tags(customer_gid)
-    if existing is None:
-        raise RuntimeError(f"Customer not found: {customer_gid}")
-    if tag not in existing:
+def _customer_remove_tags(customer_gid: str, tags: list[str]) -> None:
+    if not tags:
         return
-    new_tags = [t for t in existing if t != tag]
-    q = """
-    mutation customerUpdate($input: CustomerInput!) {
-      customerUpdate(input: $input) {
-        customer { id tags }
-        userErrors { field message }
-      }
-    }
-    """
-    res = _shopify_graphql(q, {"input": {"id": customer_gid, "tags": new_tags}})
-    errs = (res.get("customerUpdate") or {}).get("userErrors") or []
-    if errs:
-        raise RuntimeError(f"customerUpdate userErrors: {json.dumps(errs)}")
+    result = _shopify_graphql("""
+        mutation RemoveStoreTags($id: ID!, $tags: [String!]!) {
+          tagsRemove(id: $id, tags: $tags) { node { id } userErrors { message } }
+        }""", {"id": customer_gid, "tags": tags}).get("tagsRemove") or {}
+    if result.get("userErrors") or (result.get("node") or {}).get("id") != customer_gid:
+        raise RuntimeError("Shopify did not confirm tag removal")
+
+
+def _customer_remove_tag(customer_gid: str, tag: str) -> None:
+    _customer_remove_tags(customer_gid, [tag])
 
 
 def _customer_add_tag(customer_gid: str, tag: str) -> None:
-    """Add a single tag to a customer (merge-safe)."""
-    existing = _get_customer_tags(customer_gid)
-    if existing is None:
-        raise RuntimeError(f"Customer not found: {customer_gid}")
-    if tag in existing:
-        return
-    new_tags = existing + [tag]
-    q = """
-    mutation customerUpdate($input: CustomerInput!) {
-      customerUpdate(input: $input) {
-        customer { id tags }
-        userErrors { field message }
-      }
-    }
-    """
-    res = _shopify_graphql(q, {"input": {"id": customer_gid, "tags": new_tags}})
-    errs = (res.get("customerUpdate") or {}).get("userErrors") or []
-    if errs:
-        raise RuntimeError(f"customerUpdate userErrors: {json.dumps(errs)}")
+    _customer_add_tags(customer_gid, [tag])
 
 
 def _customer_add_tags(customer_gid: str, tags: list[str]) -> None:
@@ -5395,21 +5370,7 @@ async def admin_store_add_member(handle: str, request: Request):
         if member_tag in existing_tags:
             return JSONResponse({"ok": True, "already_member": True})
 
-        # Add the tag (merge-safe)
-        new_tags = existing_tags + [member_tag]
-        update_q = """
-        mutation customerUpdate($input: CustomerInput!) {
-          customerUpdate(input: $input) {
-            customer { id tags }
-            userErrors { field message }
-          }
-        }
-        """
-        res = _shopify_graphql(update_q, {"input": {"id": customer_gid, "tags": new_tags}})
-        errs = (res.get("customerUpdate") or {}).get("userErrors") or []
-        if errs:
-            raise RuntimeError(f"customerUpdate userErrors: {json.dumps(errs)}")
-
+        _customer_add_tags(customer_gid, [member_tag])
         return {"ok": True, "customer_id": customer_gid, "email": customer_email, "tag_added": member_tag}
 
     except RuntimeError as e:
@@ -5485,20 +5446,7 @@ async def admin_store_add_admin(handle: str, request: Request):
         if not tags_added:
             return {"ok": True, "email": customer_email, "tags_added": []}
 
-        new_tags = existing_tags + tags_added
-        update_q = """
-        mutation customerUpdate($input: CustomerInput!) {
-          customerUpdate(input: $input) {
-            customer { id tags }
-            userErrors { field message }
-          }
-        }
-        """
-        res = _shopify_graphql(update_q, {"input": {"id": customer_gid, "tags": new_tags}})
-        errs = (res.get("customerUpdate") or {}).get("userErrors") or []
-        if errs:
-            raise RuntimeError(f"customerUpdate userErrors: {json.dumps(errs)}")
-
+        _customer_add_tags(customer_gid, tags_added)
         return {"ok": True, "email": customer_email, "tags_added": tags_added}
 
     except RuntimeError as e:
@@ -5560,23 +5508,7 @@ async def admin_store_remove_member(handle: str, request: Request):
         customer_email = customer["email"]
         existing_tags = customer.get("tags") or []
 
-        tags_to_remove = {member_tag, admin_tag}
-        new_tags = [t for t in existing_tags if t not in tags_to_remove]
-
-        if len(new_tags) < len(existing_tags):
-            update_q = """
-            mutation customerUpdate($input: CustomerInput!) {
-              customerUpdate(input: $input) {
-                customer { id tags }
-                userErrors { field message }
-              }
-            }
-            """
-            res = _shopify_graphql(update_q, {"input": {"id": customer_gid, "tags": new_tags}})
-            errs = (res.get("customerUpdate") or {}).get("userErrors") or []
-            if errs:
-                raise RuntimeError(f"customerUpdate userErrors: {json.dumps(errs)}")
-
+        _customer_remove_tags(customer_gid, [t for t in (member_tag, admin_tag) if t in existing_tags])
         return {"ok": True, "email": customer_email}
 
     except RuntimeError as e:
@@ -5659,21 +5591,7 @@ async def admin_store_remove_admin(handle: str, request: Request):
         if admin_tag not in existing_tags:
             return {"ok": True, "email": customer_email}
 
-        # Remove only the admin tag
-        new_tags = [t for t in existing_tags if t != admin_tag]
-        update_q = """
-        mutation customerUpdate($input: CustomerInput!) {
-          customerUpdate(input: $input) {
-            customer { id tags }
-            userErrors { field message }
-          }
-        }
-        """
-        res = _shopify_graphql(update_q, {"input": {"id": customer_gid, "tags": new_tags}})
-        errs = (res.get("customerUpdate") or {}).get("userErrors") or []
-        if errs:
-            raise RuntimeError(f"customerUpdate userErrors: {json.dumps(errs)}")
-
+        _customer_remove_tag(customer_gid, admin_tag)
         return {"ok": True, "email": customer_email}
 
     except RuntimeError as e:
@@ -5923,7 +5841,7 @@ async def admin_store_list_products(handle: str, request: Request):
             data = (payload.get("data") or {}).get("products") or {}
             for edge in data.get("edges") or []:
                 node = edge["node"]
-                if is_incomplete(node):
+                if not belongs_to_store(node, handle) or is_incomplete(node):
                     continue
                 products.append({
                     "id": node["id"],
@@ -6043,12 +5961,18 @@ async def admin_store_delete_product(handle: str, product_id: str, request: Requ
     """
 
     try:
+        if not re.fullmatch(r"gid://shopify/Product/[0-9]+", product_gid):
+            return JSONResponse({"error": "Invalid product ID"}, status_code=400)
+        if not _get_custom_shop(handle) or not can_delete(_shopify_graphql, product_gid, handle):
+            return JSONResponse({"error": "Product is outside this store or shared"}, status_code=403)
         data = _shopify_graphql(mutation, {"id": product_gid})
         result = (data.get("productDelete") or {})
         errs = result.get("userErrors") or []
         if errs:
             raise RuntimeError(f"productDelete userErrors: {json.dumps(errs)}")
-        deleted_id = result.get("deletedProductId", product_gid)
+        deleted_id = result.get("deletedProductId")
+        if deleted_id != product_gid:
+            raise RuntimeError("Shopify did not confirm deletion of this product")
         return {"ok": True, "deleted_id": deleted_id}
     except RuntimeError as e:
         return JSONResponse({"error": str(e)}, status_code=502)
@@ -6471,20 +6395,8 @@ async def store_notice_ack(handle: str, request: Request):
             "tag_added": False,
         })
 
-    new_tags = current_tags + [ack_tag]
-    _ack_mutation = """
-    mutation customerUpdate($input: CustomerInput!) {
-      customerUpdate(input: $input) {
-        customer { id tags }
-        userErrors { field message }
-      }
-    }
-    """
     try:
-        res = _shopify_graphql(_ack_mutation, {"input": {"id": customer_gid, "tags": new_tags}})
-        errs = (res.get("customerUpdate") or {}).get("userErrors") or []
-        if errs:
-            return JSONResponse({"error": f"Tag update failed: {json.dumps(errs)}"}, status_code=502)
+        _customer_add_tags(customer_gid, [ack_tag])
     except Exception as e:
         return JSONResponse({"error": f"Failed to update customer tags: {e}"}, status_code=502)
 

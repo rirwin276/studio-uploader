@@ -75,6 +75,9 @@ def test_reads_every_variant_page_before_product_deletion(deprovision, monkeypat
 
 def _wire_store(monkeypatch, module):
     events = []
+    monkeypatch.setattr(module, "shopify_graphql", lambda q, v: {
+        "collection": {"id": v["id"], "handle": "team-demo"}
+    })
     monkeypatch.setattr(module, "get_metaobject_by_handle", lambda _handle: {
         "id": "gid://shopify/Metaobject/1",
         "fields": [
@@ -212,3 +215,13 @@ def test_file_delete_other_error_not_ignored(deprovision, monkeypatch):
     })
     with pytest.raises(RuntimeError, match="Access denied"):
         deprovision.delete_files(["gid://shopify/MediaImage/1"])
+
+
+def test_customer_failure_retains_store_record(deprovision, monkeypatch):
+    events = _wire_store(monkeypatch, deprovision)
+    monkeypatch.setattr(deprovision, "get_customers_with_tag", lambda _: [{"id": "1"}])
+    def reject(*_):
+        raise RuntimeError("failed")
+    monkeypatch.setattr(deprovision, "customer_remove_tags", reject)
+    assert deprovision.deprovision("team-demo", [])
+    assert not any("metaobject" in event[0] for event in events)
