@@ -89,7 +89,7 @@ def _setup(monkeypatch):
     monkeypatch.setattr(anonymous_demo, "_at_capacity", lambda _core: False)
     monkeypatch.setattr(anonymous_demo, "_unique_handle", lambda _core, _name: "raptors-demo-a1b2c3")
 
-    async def save_logo(_core, _upload, _handle):
+    async def save_logo(_core, _upload, _handle, reviewed_session=""):
         return "anonymous-logo-session"
 
     monkeypatch.setattr(anonymous_demo, "_save_logo_session", save_logo)
@@ -255,3 +255,10 @@ def test_recovers_preview_reclassified_by_legacy_intake_worker(monkeypatch):
     result = client.get('/api/demo/status', headers={'Authorization':'Bearer '+response.json()['resume_token']})
     assert result.json()['phase'] == 'ready'
     assert states['raptors-demo-a1b2c3']['store_status'] == 'anonymous_demo_unclaimed'
+
+
+def test_claim_wins_over_an_old_preview_deadline():
+    state = {"status": "ready", "expires_at": "2020-01-01T00:00:00Z"}
+    assert anonymous_demo._public_status("team", state)["phase"] == "expired"
+    state["claim_status"] = "claimed"
+    assert anonymous_demo._public_status("team", state)["phase"] == "claimed"

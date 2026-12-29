@@ -44,7 +44,7 @@ def test_only_staff_or_valid_resume(fixture):
     assert fixture.post(anonymous_demo._make_token(DEMO)).status_code==403
     assert fixture.post(anonymous_demo._make_token("other-demo-012abe")).status_code==403
     for r in (fixture.post(),fixture.post("",STAFF)):
-        assert r.json()==dict(verified=True,handle=DEMO,products_remaining=2,product_status="available",
+        assert r.json()==dict(verified=True,handle=DEMO,products_remaining=10,product_status="available",
                               valid_until=int(pd.outreach_tracking.parse_iso(fixture.state["expires_at"]).timestamp()))
         assert "no-store" in r.headers["Cache-Control"]
 
@@ -59,7 +59,7 @@ def test_stale_preview(fixture,changed):
     elif changed=="source": m.state["source"]="direct_outreach_api"
     elif changed=="wrong-shop": m.state["handle"]="other-demo-012abe"
     elif changed=="expired": m.state["expires_at"]="2024-08-04T00:00:00Z"
-    elif changed=="exhausted": m.state["prospect_demo"]={"event_counts":{"demo_product_successfully_created":2}}
+    elif changed=="exhausted": m.state["prospect_demo"]={"event_counts":{"demo_product_successfully_created":10}}
     assert m.post().status_code==403
     assert m.post("",STAFF).status_code==403
 
