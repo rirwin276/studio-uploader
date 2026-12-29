@@ -236,6 +236,11 @@ def install(app, core):
         if body.get("action") == "delete":
             if not can_delete(core._shopify_graphql, product["id"], handle):
                 raise HTTPException(403, "Product is outside this preview or shared")
+            from order_art_guard import prepare, ArtworkHold
+            try:
+                prepare(core._shopify_graphql, [product["id"]], handle)
+            except ArtworkHold as hold:
+                raise HTTPException(409, str(hold)) from hold
             deleted = mutate(core, """mutation PreviewDelete($input: ProductDeleteInput!) {
               productDelete(input: $input) { deletedProductId userErrors { message } }
             }""", {"input": {"id": product["id"]}}, "productDelete")

@@ -75,6 +75,10 @@ def test_reads_every_variant_page_before_product_deletion(deprovision, monkeypat
 
 def _wire_store(monkeypatch, module):
     events = []
+    # Isolate the file retry tests from order and checkout I/O.
+    monkeypatch.setattr(module.order_art_guard, "file_urls", lambda *_: set())
+    monkeypatch.setattr(module.order_art_guard, "prepare", lambda *a, **kw: None)
+    monkeypatch.setattr(module.order_art_guard, "verify", lambda *a, **kw: None)
     monkeypatch.setattr(module, "shopify_graphql", lambda q, v: {
         "collection": {"id": v["id"], "handle": "team-demo"}
     })
