@@ -473,7 +473,13 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
     # ------------------------------------------------------------------
     _log(f"🗑️  Step 3: Finding and deleting all products with tag {handle!r}")
     try:
+        import order_art_guard
         tagged_products = get_products_by_tag(handle)
+        protected_ids = [p["id"] for p in tagged_products if handle in p["tags"]]
+        files = {gid for gid in (logo_gid, secondary_logo_gid) if gid}
+        urls = order_art_guard.file_urls(shopify_graphql, files)
+        order_art_guard.prepare(shopify_graphql, protected_ids, handle, entire=True,
+                                files=files, urls=urls)
         _log(f"   Found {len(tagged_products)} product(s) to delete")
         for product in tagged_products:
             pid = product["id"]
@@ -491,6 +497,12 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
     except Exception as e:
         _log(f"⚠️  Step 3 error (non-fatal): {e}")
         _failed("products", e)
+    if failures:
+        return failures
+    try:
+        order_art_guard.verify(shopify_graphql, protected_ids, handle=handle, files=files, urls=urls)
+    except order_art_guard.ArtworkHold as hold:
+        return [str(hold)]
 
     # ------------------------------------------------------------------
     # Step 4: Delete the collection
