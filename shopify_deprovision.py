@@ -32,6 +32,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import requests
+import order_art_guard
 
 
 # -----------------------------
@@ -736,6 +737,11 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
         # The filename scan is essential for retries: after a partial cleanup,
         # the product/metafield may already be gone while its file remains.
         product_file_gids.update(get_store_named_file_gids(handle))
+        protected_ids = [p["id"] for p in safe_products]
+        guard_files = product_file_gids | {g for g in (logo_gid, secondary_logo_gid) if g}
+        references = order_art_guard.file_urls(shopify_graphql, guard_files) | print_file_urls
+        order_art_guard.prepare(shopify_graphql, protected_ids, handle, entire=True,
+                                files=guard_files, urls=references)
         _log(
             f"   Found {len(safe_products)} product(s), "
             f"{len(print_file_urls)} referenced print URL(s), and "
@@ -768,6 +774,14 @@ def deprovision(handle: str, log: List[str]) -> List[str]:
         _log("❌ Skipping generated-file deletion because at least one product still exists")
         return failures
 
+    # Order linkage can disappear from line items when a product is removed.
+    # Re-read stored dispatch URLs and surviving references before removing art.
+    if guard_files:
+        try:
+            order_art_guard.verify(shopify_graphql, protected_ids, handle=handle,
+                                   files=guard_files, urls=references)
+        except order_art_guard.ArtworkHold as hold:
+            return [str(hold)]
     if product_file_gids:
         try:
             delete_files(sorted(product_file_gids))

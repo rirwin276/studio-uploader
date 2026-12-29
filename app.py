@@ -5965,6 +5965,11 @@ async def admin_store_delete_product(handle: str, product_id: str, request: Requ
             return JSONResponse({"error": "Invalid product ID"}, status_code=400)
         if not _get_custom_shop(handle) or not can_delete(_shopify_graphql, product_gid, handle):
             return JSONResponse({"error": "Product is outside this store or shared"}, status_code=403)
+        from order_art_guard import prepare, ArtworkHold
+        try:
+            prepare(_shopify_graphql, [product_gid], handle)
+        except ArtworkHold as hold:
+            return JSONResponse({"error": str(hold)}, status_code=409)
         data = _shopify_graphql(mutation, {"id": product_gid})
         result = (data.get("productDelete") or {})
         errs = result.get("userErrors") or []
