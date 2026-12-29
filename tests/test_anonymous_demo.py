@@ -98,7 +98,7 @@ def _setup(monkeypatch):
     monkeypatch.setattr(anonymous_demo, "_at_capacity", lambda _core: False)
     monkeypatch.setattr(anonymous_demo, "_unique_handle", lambda _core, _name: "raptors-demo-a1b2c3")
 
-    async def save_logo(_core, _upload, _handle):
+    async def save_logo(_core, _upload, _handle, reviewed_session=""):
         return "anonymous-logo-session"
 
     monkeypatch.setattr(anonymous_demo, "_save_logo_session", save_logo)
@@ -306,3 +306,10 @@ def test_mixed_store_activates_only_products_with_real_images():
     assert count == 1
     assert [entry[0] for entry in core.activated] == ["products/1.json"]
     assert core.tagged.count("gid://shopify/Product/2") == 2
+
+
+def test_claim_wins_over_an_old_preview_deadline():
+    state = {"status": "ready", "expires_at": "2020-01-01T00:00:00Z"}
+    assert anonymous_demo._public_status("team", state)["phase"] == "expired"
+    state["claim_status"] = "claimed"
+    assert anonymous_demo._public_status("team", state)["phase"] == "claimed"

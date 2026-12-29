@@ -490,6 +490,10 @@ def _public_status(handle: str, state: Dict[str, Any]) -> Dict[str, Any]:
     }.get(status, "building")
     if str(state.get("claim_status") or "unclaimed").lower() == "claimed":
         phase = "claimed"
+    elif phase == "ready":
+        expiry = outreach_tracking.parse_iso(state.get("expires_at"))
+        if expiry and expiry <= datetime.now(timezone.utc):
+            phase = "expired"
     result: Dict[str, Any] = {
         "ok": True,
         "phase": phase,

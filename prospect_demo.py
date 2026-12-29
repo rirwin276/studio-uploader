@@ -2,7 +2,7 @@
 
 The browser never talks to these routes directly.  Printful_Automation's
 signed Shopify App Proxy relay calls them with ``X-Admin-Secret`` after it has
-verified the proxy signature.  Keeping the one-product allowance in this
+verified the proxy signature.  Keeping the product allowance in this
 service makes the limit durable and independent of browser state.
 """
 
@@ -112,6 +112,9 @@ def _confirm_unclaimed(core: Any, handle: str, state: Dict[str, Any]) -> bool:
     if not _is_unclaimed_prospect(state):
         return False
     if outreach_tracking.is_anonymous_demo_source(state.get("source")):
+        expiry = outreach_tracking.parse_iso(state.get('expires_at'))
+        if expiry and expiry <= outreach_tracking.parse_iso(outreach_tracking.utc_iso()):
+            return False
         # Anonymous previews have no signed-in owner to fall back on. Refuse
         # design access if the authoritative Shopify check is unavailable.
         try:
@@ -154,7 +157,7 @@ def _demo(state: Dict[str, Any]) -> Dict[str, Any]:
 
 def _product_limit(state: Dict[str, Any], demo: Dict[str, Any]) -> int:
     if outreach_tracking.is_anonymous_demo_source(state.get("source")):
-        return 2
+        return 10
     try:
         return max(1, int(demo.get("product_limit") or 1))
     except (TypeError, ValueError):
@@ -283,6 +286,7 @@ def _public_state(
         "product_limit": product_limit,
         "products_created": products_created,
         "products_remaining": max(0, product_limit - products_created),
+        "expires_at": state.get("expires_at") if outreach_tracking.is_anonymous_demo_source(state.get("source")) else None,
         "last_product_status": stored_status,
         "product_status": (
             "available" if outreach_tracking.is_anonymous_demo_source(state.get("source"))
@@ -532,7 +536,7 @@ def install_prospect_demo_routes(app: Any, core: Any) -> bool:
             if not staff and products_created >= product_limit:
                 return JSONResponse(
                     {
-                        "error": f"You created both preview products. Claim your free store to build more.",
+                        "error": f"You’ve created all {product_limit} preview products. Claim your free store to build more.",
                         "product_status": "completed",
                         "product_limit": product_limit,
                         "products_created": products_created,
