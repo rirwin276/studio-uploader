@@ -22,7 +22,7 @@ import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from fastapi import FastAPI, UploadFile, File, Query, Request, Form
-from product_visibility import is_incomplete, can_show, initial_build_pending
+from product_visibility import is_incomplete, can_show, initial_build_pending, can_delete
 from fastapi.responses import JSONResponse, Response, HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -5962,12 +5962,23 @@ async def admin_store_delete_product(handle: str, product_id: str, request: Requ
     """
 
     try:
+        if not re.fullmatch(r"gid://shopify/Product/[0-9]+", product_gid):
+            return JSONResponse({"error": "Invalid product ID"}, status_code=400)
+        if not _get_custom_shop(handle) or not can_delete(_shopify_graphql, product_gid, handle):
+            return JSONResponse({"error": "Product is outside this store or shared"}, status_code=403)
+        from order_art_guard import prepare, ArtworkHold
+        try:
+            prepare(_shopify_graphql, [product_gid], handle)
+        except ArtworkHold as hold:
+            return JSONResponse({"error": str(hold)}, status_code=409)
         data = _shopify_graphql(mutation, {"id": product_gid})
         result = (data.get("productDelete") or {})
         errs = result.get("userErrors") or []
         if errs:
             raise RuntimeError(f"productDelete userErrors: {json.dumps(errs)}")
-        deleted_id = result.get("deletedProductId", product_gid)
+        deleted_id = result.get("deletedProductId")
+        if deleted_id != product_gid:
+            raise RuntimeError("Shopify did not confirm deletion of this product")
         return {"ok": True, "deleted_id": deleted_id}
     except RuntimeError as e:
         return JSONResponse({"error": str(e)}, status_code=502)

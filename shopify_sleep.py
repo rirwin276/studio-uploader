@@ -267,6 +267,9 @@ def sleep_store(handle: str, metaobject_id: str, log: List[str]) -> None:
     # --- Delete products ---
     try:
         products = _get_products_by_tag(handle)
+        from order_art_guard import prepare
+        prepare(_shopify_graphql, [p["id"] for p in products if handle in p["tags"]],
+                handle, entire=True)
         _log(f"   Found {len(products)} product(s) to delete")
         for product in products:
             pid = product["id"]
