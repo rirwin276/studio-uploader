@@ -424,13 +424,78 @@ def _run_build(
     _refresh_readiness(core, handle)
 
 
-def _refresh_readiness(core: Any, handle: str) -> Dict[str, Any]:
+def _first_gear(core, handle, state, fields):
+    """Read-only photos for the authenticated creator. Never publish a draft."""
+    now = datetime.now(timezone.utc)
+    created = outreach_tracking.parse_iso(state.get("created_at"))
+    expires = outreach_tracking.parse_iso(state.get("expires_at"))
+    if (not created or now-created < timedelta(minutes=5) or not expires or expires <= now
+            or state.get("handle") != handle or not re.fullmatch(r"[a-z0-9-]+-demo-[a-f0-9]{6}", handle)
+            or state.get("status") not in {"anonymous_building","building"}
+            or state.get("claim_status") != "unclaimed" or state.get("store_status") != STORE_STATUS
+            or fields.get("owner_customer_id") != "unclaimed" or fields.get("status") != "building"
+            or fields.get("collection_handle",handle) != handle or fields.get("join_code") not in (None,"","1")):
+        return []
+    result = core._shopify_graphql("""
+      query DemoFirstGear($q:String!) {
+        products(first:40,query:$q,sortKey:CREATED_AT) {
+          nodes { id title tags status media(first:12) { nodes { alt ... on MediaImage { image { url } } } } }
+        }
+      }""", {"q": f"tag:{handle} AND tag:ss-anonymous-demo AND status:draft"})
+    items = {}
+    for product in (result.get("products") or {}).get("nodes") or []:
+        tags = set(product.get("tags") or [])
+        if (product.get("status") != "DRAFT" or not {handle,"ss-anonymous-demo"} <= tags
+                or "ss-preview-hidden" in tags or is_incomplete(product)
+                or any(t.startswith(("custom-build--","store:")) and t not in
+                       {"custom-build--"+handle,"store:"+handle} for t in tags)
+                or any(re.fullmatch(r"[a-z0-9-]+-demo-[a-f0-9]{6}",t) and t!=handle
+                       and not t.endswith("--"+handle) for t in tags)):
+            continue
+        fronts, backs = {}, {}
+        for media in (product.get("media") or {}).get("nodes") or []:
+            url = str((media.get("image") or {}).get("url") or "")
+            label = str(media.get("alt") or "").strip().lower()
+            file = "_" + url.split("?")[0].rsplit("/",1)[-1].lower()
+            if (not url.startswith("https://cdn.shopify.com/") or "_"+handle+"_" not in file
+                    or "_lifestyle_" in file or "_model_" in file):
+                continue
+            side, _, color = label.partition(":")
+            if not label:
+                view = re.search(r"_(front|back)_+([a-z0-9-]+)_",file.split("_"+handle+"_",1)[1])
+                if not view:
+                    continue
+                side,color = view.groups()
+            if side in ("front view","front mockup","front"):
+                fronts.setdefault(color.strip(),url)
+            elif side in ("back view","back mockup","back"):
+                backs.setdefault(color.strip(),url)
+        paired = "ss-sport-starter" in tags or "design--front-back" in tags
+        color = next((c for c in fronts if c in backs),None)
+        if not fronts or (paired and color is None):
+            continue
+        if color is None:
+            color = next(iter(fronts))
+        gid = product.get("id")
+        if gid and product.get("title"):
+            items[gid] = {"title":product["title"], "front":fronts[color], "back":backs.get(color)}
+    return list(items.values()) if len(items)>=2 else []
+
+
+def _refresh_readiness(core: Any, handle: str, *, first_gear=False) -> Dict[str, Any]:
     state = outreach_tracking.read(core, handle)
     if str(state.get("status") or "") not in {"anonymous_building", "building", "queued", "provisioned"}:
         return state
     shop = core._get_custom_shop(handle)
     fields = (shop or {}).get("fields") or {}
     if str(fields.get("is_fully_ready") or "").lower() != "true":
+        if first_gear:
+            try:
+                photos = _first_gear(core,handle,state,fields)
+                if photos:
+                    return {**state, "_first_gear": photos}
+            except Exception as exc:
+                print("[demo] optional first gear unavailable",type(exc).__name__,flush=True)
         return state
     # Reuse the existing readiness contract: optional module failures don't
     # block a store that the normal builder has already marked usable.
@@ -620,7 +685,7 @@ def install_anonymous_demo_routes(app: Any, core: Any) -> bool:
             return JSONResponse({"error": "invalid return link"}, status_code=401)
         if str(state.get("status") or "") in {"anonymous_building", "building", "queued", "provisioned"}:
             try:
-                state = _refresh_readiness(core, handle)
+                state = _refresh_readiness(core, handle, first_gear=request.query_params.get("gear")=="1")
             except Exception:
                 return JSONResponse({"error": "Unable to verify product readiness. Please retry."}, status_code=503)
         elif str(state.get("status") or "") == "ready":
@@ -628,6 +693,9 @@ def install_anonymous_demo_routes(app: Any, core: Any) -> bool:
                 _activate_store_products(core, handle)
             except Exception:
                 return JSONResponse({"error": "Unable to prepare store products. Please retry."}, status_code=503)
-        return JSONResponse(_public_status(handle, state), headers={"Cache-Control": "no-store"})
+        payload = _public_status(handle, state)
+        if payload["phase"]=="building" and state.get("_first_gear"):
+            payload["first_gear"] = state["_first_gear"]
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     return True
