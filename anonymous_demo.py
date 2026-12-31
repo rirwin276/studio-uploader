@@ -471,7 +471,10 @@ def _first_gear(core, handle, state, fields):
     result = core._shopify_graphql("""
       query DemoFirstGear($q:String!) {
         products(first:40,query:$q,sortKey:CREATED_AT) {
-          nodes { id title tags status media(first:12) { nodes { alt ... on MediaImage { image { url } } } } }
+          nodes { id title tags status
+            a:metafield(namespace:"custom",key:"pro_artwork_sources"){value}
+            b:metafield(namespace:"custom",key:"personalization"){value}
+            media(first:12) { nodes { alt ... on MediaImage { image { url } } } } }
         }
       }""", {"q": f"tag:{handle} AND tag:ss-anonymous-demo AND status:draft"})
     items = {}
@@ -493,7 +496,9 @@ def _first_gear(core, handle, state, fields):
                     or "_lifestyle_" in file or "_model_" in file):
                 continue
             side, _, color = label.partition(":")
-            if not label:
+            if "_chest_left_dtf_" in file:
+                side,color="front",file.split("_chest_left_dtf_",1)[1].split("_")[0]
+            elif not label:
                 view = re.search(r"_(front|back)_+([a-z0-9-]+)_",file.split("_"+handle+"_",1)[1])
                 if not view:
                     continue
@@ -502,7 +507,7 @@ def _first_gear(core, handle, state, fields):
                 fronts.setdefault(color.strip(),url)
             elif side in ("back view","back mockup","back"):
                 backs.setdefault(color.strip(),url)
-        paired = "ss-sport-starter" in tags or "design--front-back" in tags
+        paired = "ss-sport-starter" in tags or any(t.startswith("ss-demo-starter-") for t in tags)
         color = next((c for c in fronts if c in backs),None)
         if not fronts or (paired and color is None):
             continue
@@ -510,7 +515,32 @@ def _first_gear(core, handle, state, fields):
             color = next(iter(fronts))
         gid = product.get("id")
         if gid and product.get("title"):
-            items[gid] = {"title":product["title"], "front":fronts[color], "back":backs.get(color)}
+            item = {"title":product["title"], "front":fronts[color], "back":backs.get(color)}
+            model = next((t[7:].upper() for t in tags if t.startswith("model--")), "")
+            if model in {"BC3001Y","BC3501Y","G5000B","CC1467Y"}:
+                item["age"]="Youth"
+            elif model in {"BC3001","BC3501","BC3413","G3719","CC1717","UNDERARMOUR","NL6733","MC1790","M2580","M2480","AS5161","IND4000"}:
+                item["age"]="Adult"
+            # Return only display fields, never production URLs or the full recipe.
+            if item["back"]:
+                try:
+                    art = json.loads((product.get("a") or {}).get("value") or "{}")["sources"]["back"]
+                    if re.fullmatch(r"(soft-(mom|dad|freedom|dip|plate|diamond|white)|stitch-(base|soft)|ice-(rush|shadow|salute|camo|glory)|camo-diamond|stars-plate|liberty-dip)-v1|soft-freedom-v2",art.get("template","")):
+                        item["design"]=art["template"]
+                        if re.fullmatch("[A-Za-z]{3,12}",art.get("lettering") or ""):
+                            item["ink"]=art["lettering"]
+                except (ValueError,KeyError,TypeError,AttributeError):
+                    pass
+                try:
+                    info = json.loads((product.get("b") or {}).get("value") or "{}")
+                    if info.get("enabled") and not item.get("design"):
+                        item["design"]="name" if info.get("name_only") else "number"
+                        for k in ("color_hex","outline_color_hex"):
+                            if re.fullmatch("#[a-fA-F0-9]{6}",info.get(k) or ""):
+                                item[k]=info[k]
+                except (ValueError,TypeError,AttributeError):
+                    pass
+            items[gid] = item
     return list(items.values()) if len(items)>=2 else []
 
 
