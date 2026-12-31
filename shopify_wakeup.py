@@ -212,9 +212,7 @@ def _publish_collection(collection_id: str) -> None:
 
 def _update_collection_rule_set(collection_id: str, handle: str, sport_tag: str) -> None:
     """
-    Update an existing smart collection to use OR logic with two rules:
-    TAG = handle  OR  TAG = sport_tag
-    Only called when sport_tag is non-empty.
+    Restore exact store membership even when waking a legacy collection.
     """
     q = """
     mutation collectionUpdate($input: CollectionInput!) {
@@ -228,10 +226,9 @@ def _update_collection_rule_set(collection_id: str, handle: str, sport_tag: str)
         "input": {
             "id": collection_id,
             "ruleSet": {
-                "appliedDisjunctively": True,
+                "appliedDisjunctively": False,
                 "rules": [
                     {"column": "TAG", "relation": "EQUALS", "condition": handle},
-                    {"column": "TAG", "relation": "EQUALS", "condition": sport_tag},
                 ],
             },
         }
@@ -251,9 +248,7 @@ def _ensure_smart_collection(handle: str, title: str, sport_tag: str = "") -> st
     """
     existing = _collection_by_handle(handle)
     if existing:
-        # If a sport_tag is present, update the rule set to OR logic
-        if sport_tag:
-            _update_collection_rule_set(existing["id"], handle, sport_tag)
+        _update_collection_rule_set(existing["id"], handle, sport_tag)
         return existing["id"]
 
     # Create the collection with a TAG EQUALS handle rule.
@@ -271,15 +266,8 @@ def _ensure_smart_collection(handle: str, title: str, sport_tag: str = "") -> st
             "handle": handle,
             "templateSuffix": COLLECTION_TEMPLATE_SUFFIX,
             "ruleSet": {
-                "appliedDisjunctively": bool(sport_tag),
-                "rules": (
-                    [
-                        {"column": "TAG", "relation": "EQUALS", "condition": handle},
-                        {"column": "TAG", "relation": "EQUALS", "condition": sport_tag},
-                    ]
-                    if sport_tag
-                    else [{"column": "TAG", "relation": "EQUALS", "condition": handle}]
-                ),
+                "appliedDisjunctively": False,
+                "rules": [{"column": "TAG", "relation": "EQUALS", "condition": handle}],
             },
         }
     }
@@ -409,8 +397,6 @@ def wakeup(handle: str, log: List[str]) -> Optional[str]:
         storefront_name = _get_metaobject_name(handle) or handle
         type_of_store = _get_metaobject_type_of_store(handle) or ""
         sport_tag = _sport_tag_from_type(type_of_store)
-        if sport_tag:
-            _log(f"   🏷️  Sport tag for collection: {sport_tag!r}")
         collection_id = _ensure_smart_collection(handle, storefront_name, sport_tag)
         _log(f"   ✅ Smart collection ready: {collection_id}")
         try:
