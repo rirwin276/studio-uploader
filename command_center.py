@@ -284,7 +284,7 @@ def _store_nodes(core) -> list[Dict[str, Any]]:
     query = """
     query CommandCenterStores($type: String!, $after: String) {
       metaobjects(type: $type, first: 100, after: $after) {
-        nodes { handle displayName fields { key value } }
+        nodes { handle displayName createdAt fields { key value } }
         pageInfo { hasNextPage endCursor }
       }
     }
@@ -786,13 +786,13 @@ def _build_summary(core) -> Dict[str, Any]:
             "status": (fields.get("status") or "active").strip().lower(),
             "join_mode": (fields.get("join_mode") or "secure").strip().lower(),
             "source": str(source).strip().lower() or "unknown",
-            "created_at": fields.get("created_at") or fields.get("createdAt") or None,
+            "created_at": node.get("createdAt") or fields.get("created_at") or fields.get("createdAt") or None,
             "updated_at": fields.get("updated_at") or fields.get("updatedAt") or None,
         })
         outreach = outreach_states.get(handle)
         if outreach:
             store = stores[-1]
-            store["outreach"] = dict(outreach)
+            store["outreach"] = {k:v for k,v in outreach.items() if k not in {"resume_token_hash","resume_token","claim_token","contact_email"}}
             # Repository outreach timestamps are the canonical order for new
             # stores; legacy stores continue to use their collection timestamp.
             store["created_at"] = outreach.get("built_at") or outreach.get("created_at") or store.get("created_at")

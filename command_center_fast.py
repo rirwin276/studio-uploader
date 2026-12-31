@@ -1,7 +1,8 @@
 """Small directory responses; expensive Shopify scans refresh off-request."""
 from __future__ import annotations
 
-import copy
+import copy, os, json
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 
@@ -48,27 +49,120 @@ def _refresh(core, force=False):
     threading.Thread(target=build, daemon=True, name="command-center-refresh").start()
 
 
-def _stores(core):
+# Public display fields only. Never expose raw tracking states or return links.
+_ACTIONS = set("""prospect_store_opened admin_demo_opened store_customizer_opened
+store_appearance_changed add_product_opened product_selected artwork_step_reached
+product_preview_completed demo_product_publish_clicked authentication_started
+store_successfully_claimed demo_product_successfully_created demo_product_build_failed""".split())
+
+
+def _signals(core, handles):
+    result = {}
+    for start in range(0, len(handles), 24):
+        group = handles[start:start+24]
+        definitions = ", ".join(f"$s{i}: String!" for i in range(len(group)))
+        parts = [f's{i}:metaobjectByHandle(handle:{{type:"outreach_tracking",handle:$s{i}}})'
+                 '{ handle field(key:"data"){value} }' for i in range(len(group))]
+        data = core._shopify_graphql("query RecentStoreEvents("+definitions+") {"+" ".join(parts)+"}",
+                                     {f"s{i}":h for i,h in enumerate(group)})
+        for i, handle in enumerate(group):
+            record = data.get(f"s{i}")
+            if not record or record.get("handle") != handle:
+                continue
+            try:
+                state = json.loads((record.get("field") or {}).get("value") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(state, dict) and state.get("handle",handle)==handle:
+                result[handle] = state
+    return result
+
+
+def _row(node, state, now):
+    f = cc._field_map(node)
+    handle = cc._normalized_handle(node.get("handle") or "")
+    owner = str(f.get("owner_customer_id") or "").strip().lower()
+    claimed = owner not in ("","unclaimed","0","none")
+    source = state.get("source")
+    demo = source == "anonymous_demo"
+    kind = ("Claimed demo" if claimed else "Demo") if demo else (
+        "Claimed" if claimed else "Unclaimed" if owner=="unclaimed" else "Unknown")
+    status = str(f.get("status") or "unknown").strip().lower()
+    created = cc._parse_datetime(node.get("createdAt") or f.get("created_at"))
+    ready = cc._parse_datetime(state.get("ready_at"))
+    expires = cc._parse_datetime(state.get("expires_at"))
+    verified = (status=="active" and str(f.get("is_fully_ready")).lower()=="true"
+                and bool(f.get("collection_handle")) and kind!="Unknown"
+                and (claimed or state.get("status") not in ("deleted","expired","failed","declined"))
+                and (claimed or not expires or expires>now))
+    if demo and not claimed and not ready:
+        verified = False
+    # A wakeup, claim or later product never resets the initial creation window.
+    stamp = ready or created
+    recent = bool(verified and created and stamp and now-timedelta(days=7)<=created<=stamp<=now)
+    signals = state.get("prospect_demo") or {}
+    if not isinstance(signals,dict):
+        signals = {}
+    events = {}
+    for e in signals.get("events") or []:
+        if not isinstance(e,dict) or e.get("event") not in _ACTIONS:
+            continue
+        at = cc._parse_datetime(e.get("at"))
+        if at and created and created-timedelta(minutes=2)<=at<=now:
+            events[e["event"]] = max(at, events.get(e["event"],at))
+    counts = signals.get("event_counts") or {}
+    made = str(counts.get("demo_product_successfully_created") or 0) if isinstance(counts,dict) else "0"
+    logo = (((node.get("logo") or {}).get("reference") or {}).get("image") or {}).get("url") or ""
+    return dict(handle=handle, name=f.get("name") or node.get("displayName") or handle,
+                collection_handle=f.get("collection_handle") or handle, status=status,
+                created_at=created.isoformat() if created else None,
+                logo=logo if logo.startswith("https://cdn.shopify.com/") else "",
+                ownership=kind, program=f.get("type_of_store") or "",
+                build_at=stamp.isoformat() if recent else None,
+                ready_time=bool(ready), is_ready=verified,
+                expires_at=expires.isoformat() if expires and not claimed else None,
+                demo_products=int(made) if made.isdigit() and len(made)<5 else 0,
+                actions=[dict(event=k,at=t.isoformat()) for k,t in
+                         sorted(events.items(),key=lambda x:x[1],reverse=True)])
+
+
+def _stores(core, force=False):
     global _directory
     with _directory_lock:
-        if _directory and time.monotonic() - _directory[0] < 60:
+        if not force and _directory and time.monotonic()-_directory[0]<30:
             return copy.deepcopy(_directory[1])
+        query = """query CommandDirectory($type:String!, $after:String) {
+          metaobjects(type:$type,first:50,after:$after){
+            nodes{handle displayName createdAt fields{key value}
+              logo:field(key:"logo"){reference{...on MediaImage{image{url(transform:{maxWidth:144})}}}}}
+            pageInfo{hasNextPage endCursor}}}"""
+        nodes = cc._page_all(core,query,"metaobjects",{"type":os.getenv("METAOBJECT_TYPE","custom_shop").strip()})
+        now = datetime.now(timezone.utc)
+        handles = [n["handle"] for n in nodes if n.get("handle") and
+                   (cc._parse_datetime(n.get("createdAt")) or now-timedelta(days=31)) >= now-timedelta(days=30)]
+        try:
+            states = _signals(core,handles)
+        except Exception:
+            core.log.exception("Recent store actions unavailable")
+            states = None
         rows = []
-        for node in cc._store_nodes(core):
-            fields = cc._field_map(node)
-            handle = cc._normalized_handle(str(node.get("handle") or ""))
-            if handle:
-                rows.append({"handle": handle, "name": fields.get("name") or node.get("displayName") or handle,
-                             "collection_handle": fields.get("collection_handle") or handle,
-                             "status": fields.get("status") or "active",
-                             "created_at": fields.get("created_at")})
-        _directory = (time.monotonic(), rows)
+        for n in nodes:
+            if not n.get("handle"):
+                continue
+            row = _row(n,(states or {}).get(n["handle"],{}),now)
+            if states is None and not row["ownership"].startswith("Claimed"):
+                row["build_at"] = None
+            row["events_available"] = states is not None and n["handle"] in handles
+            if row["handle"] and row["status"]!="deleted":
+                rows.append(row)
+        _directory = (time.monotonic(),rows)
         return copy.deepcopy(rows)
 
 
 def _compact(store):
     """Keep ranking/highlights, with no member identities or activity arrays."""
     row = {k: copy.deepcopy(v) for k, v in store.items() if k in {
+        "logo","ownership","build_at","ready_time","is_ready","actions","expires_at","demo_products","program","events_available",
         "handle", "name", "collection_handle", "status", "created_at", "source",
         "observability", "decision", "products", "sales", "activity", "customers"}}
     row["customers"] = {k: v for k, v in row.get("customers", {}).items() if k not in {"store_admins", "platform_admins"}}
@@ -163,12 +257,17 @@ def _storage(core):
 
 def install_fast_routes(app, core):
     @app.get("/admin/command-center/index")
-    def index(request: Request, refresh: bool = False):
+    def index(request: Request, refresh: bool = False, brief: bool = False):
         denied = _denied(core, request)
         if denied is not None:
             return denied
         try:
-            directory = _stores(core)
+            directory = _stores(core, force=refresh)
+            if brief:
+                return {"ok":True, "server_time":cc._utc_now(),
+                        "stores":[r for r in directory if r.get("build_at")],
+                        "partial":any(not r["events_available"] and r.get("created_at") and
+                                      (cc._age_days(r["created_at"]) or 0)<7 for r in directory)}
             snapshot = _snapshot()
             _refresh(core, refresh)
             by_handle = {s["handle"]: s for s in (snapshot or {}).get("stores", [])}
@@ -177,7 +276,7 @@ def install_fast_routes(app, core):
             for row in rows:
                 row["created_at"] = row.get("created_at") or by_handle.get(row["handle"], {}).get("created_at")
             rows.sort(key=lambda s: (s.get("last_engagement_at") or "", s.get("created_at") or ""), reverse=True)
-            return {"ok": True, "storage": _storage(core), "stores": rows, "highlights": (snapshot or {}).get("highlights", {}),
+            return {"ok": True, "server_time": cc._utc_now(), "stores": rows, "highlights": (snapshot or {}).get("highlights", {}),
                     "generated_at": (snapshot or {}).get("generated_at"), "refreshing": _running,
                     "metrics_ready": bool(snapshot), "stale": cc._cache_get() is None,
                     "refresh_failed": _last_error, "data_quality": (snapshot or {}).get("data_quality", {})}
@@ -206,9 +305,10 @@ def install_fast_routes(app, core):
         denied = _denied(core, request)
         if denied is not None:
             return denied
+        storage = _storage(core)
         snapshot = _snapshot()
         _refresh(core)
         if not snapshot:
-            return JSONResponse({"ok": True, "pending": True}, status_code=202)
-        return {"ok": True, "totals": snapshot["totals"], "generated_at": snapshot["generated_at"],
+            return JSONResponse({"ok": True, "pending": True, "storage":storage}, status_code=202)
+        return {"ok": True, "storage":storage, "totals": snapshot["totals"], "generated_at": snapshot["generated_at"],
                 "data_quality": snapshot["data_quality"], "stale": cc._cache_get() is None}
