@@ -1,7 +1,9 @@
 """Small directory responses; expensive Shopify scans refresh off-request."""
 from __future__ import annotations
 
-import copy, os, json
+import copy
+import json
+import os
 from datetime import datetime, timedelta, timezone
 import threading
 import time
@@ -160,7 +162,7 @@ def _stores(core, force=False):
 
 
 def _compact(store):
-    """Keep ranking/highlights, with no member identities or activity arrays."""
+    """Keep ranking and compact milestones without member lists or sessions."""
     row = {k: copy.deepcopy(v) for k, v in store.items() if k in {
         "logo","ownership","build_at","ready_time","is_ready","actions","expires_at","demo_products","program","events_available",
         "handle", "name", "collection_handle", "status", "created_at", "source",
@@ -170,6 +172,7 @@ def _compact(store):
     row.get("activity", {}).pop("recent_sessions", None)
     activity = row.get("activity", {})
     stamps = [
+        *((e.get('at') for e in row.get('actions',[]) if isinstance(e,dict))),
         (activity.get("last_non_super_admin_session") or {}).get("at"),
         (activity.get("last_authenticated_customer_activity") or {}).get("at"),
         (row.get("sales", {}).get("last_purchase") or {}).get("created_at"),
@@ -264,6 +267,18 @@ def install_fast_routes(app, core):
         try:
             directory = _stores(core, force=refresh)
             if brief:
+                # Only use a recent snapshot. The dashboard never starts the costly scans.
+                with cc._CACHE_LOCK:
+                    snapshot = cc._SUMMARY_CACHE
+                    cached = snapshot[1] if snapshot and time.monotonic()-snapshot[0]<=cc._SUMMARY_CACHE_TTL else {}
+                by_store = {s["handle"]:s for s in cached.get("stores",[])}
+                for r in directory:
+                    old = by_store.get(r["handle"],{})
+                    seen = ((old.get("activity") or {}).get("last_non_super_admin_session") or {}).get("at")
+                    if seen and cc._parse_datetime(seen) and r.get("created_at") and cc._parse_datetime(seen)>=cc._parse_datetime(r["created_at"]):
+                        r["visit_at"] = seen
+                    if (old.get("sales") or {}).get("observable") and old.get("collection_handle")==r["collection_handle"]:
+                        r["order_count"] = old["sales"].get("order_count")
                 return {"ok":True, "server_time":cc._utc_now(),
                         "stores":[r for r in directory if r.get("build_at")],
                         "partial":any(not r["events_available"] and r.get("created_at") and
