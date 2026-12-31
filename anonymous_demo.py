@@ -531,7 +531,7 @@ def _first_gear(core, handle, state, fields):
             if item["back"]:
                 try:
                     art = json.loads((product.get("a") or {}).get("value") or "{}")["sources"]["back"]
-                    if re.fullmatch(r"(soft-(mom|dad|freedom|dip|plate|diamond|white)|stitch-(base|soft)|ice-(rush|shadow|salute|camo|glory)|camo-diamond|stars-plate|liberty-dip)-v1|soft-freedom-v[234]",art.get("template","")):
+                    if re.fullmatch(r"(soft-(mom|dad|freedom|dip|plate|diamond|white)|stitch-(base|soft)|ice-(rush|shadow|salute|camo|glory)|camo-diamond|stars-plate|liberty-dip)-v1|soft-freedom-v[2345]",art.get("template","")):
                         item["design"]=art["template"]
                         if re.fullmatch("[A-Za-z]{3,12}",art.get("lettering") or ""):
                             item["ink"]=art["lettering"]
@@ -546,8 +546,12 @@ def _first_gear(core, handle, state, fields):
                                 item[k]=info[k]
                 except (ValueError,TypeError,AttributeError):
                     pass
+            if "ss-lead-3413" in tags:
+                item["lead"]=1
+            elif "G3719_front" in tags and "personalized-back" not in tags and not paired:
+                item["lead"]=2
             items[gid] = item
-    return list(items.values()) if len(items)>=2 else []
+    return sorted(items.values(),key=lambda row:row.get("lead",3)) if len(items)>=2 else []
 
 
 def _refresh_readiness(core: Any, handle: str, *, first_gear=False) -> Dict[str, Any]:
