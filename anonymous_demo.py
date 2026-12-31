@@ -474,7 +474,7 @@ def _first_gear(core, handle, state, fields):
           nodes { id title tags status
             a:metafield(namespace:"custom",key:"pro_artwork_sources"){value}
             b:metafield(namespace:"custom",key:"personalization"){value}
-            media(first:12) { nodes { alt ... on MediaImage { image { url } } } } }
+            media(first:32) { pageInfo { hasNextPage } nodes { status alt ... on MediaImage { image { url } } } } }
         }
       }""", {"q": f"tag:{handle} AND tag:ss-anonymous-demo AND status:draft"})
     items = {}
@@ -486,6 +486,11 @@ def _first_gear(core, handle, state, fields):
                        {"custom-build--"+handle,"store:"+handle} for t in tags)
                 or any(re.fullmatch(r"[a-z0-9-]+-demo-[a-f0-9]{6}",t) and t!=handle
                        and not t.endswith("--"+handle) for t in tags)):
+            continue
+        gallery = product.get("media") or {}
+        if (gallery.get("pageInfo") or {}).get("hasNextPage") or any(
+                shot.get("status") != "READY" or not (shot.get("image") or {}).get("url")
+                for shot in gallery.get("nodes") or []):
             continue
         fronts, backs = {}, {}
         for media in (product.get("media") or {}).get("nodes") or []:
@@ -507,7 +512,8 @@ def _first_gear(core, handle, state, fields):
                 fronts.setdefault(color.strip(),url)
             elif side in ("back view","back mockup","back"):
                 backs.setdefault(color.strip(),url)
-        paired = "ss-sport-starter" in tags or any(t.startswith("ss-demo-starter-") for t in tags)
+        paired = bool({"ss-sport-starter", "personalized-back"} & tags) or any(
+            t.startswith("ss-demo-starter-") or t.endswith("_front_back") for t in tags)
         color = next((c for c in fronts if c in backs),None)
         if not fronts or (paired and color is None):
             continue
