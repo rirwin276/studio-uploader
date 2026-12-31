@@ -531,7 +531,7 @@ def _first_gear(core, handle, state, fields):
             if item["back"]:
                 try:
                     art = json.loads((product.get("a") or {}).get("value") or "{}")["sources"]["back"]
-                    if re.fullmatch(r"(soft-(mom|dad|freedom|dip|plate|diamond|white)|stitch-(base|soft)|ice-(rush|shadow|salute|camo|glory)|camo-diamond|stars-plate|liberty-dip)-v1|soft-freedom-v[23]",art.get("template","")):
+                    if re.fullmatch(r"(soft-(mom|dad|freedom|dip|plate|diamond|white)|stitch-(base|soft)|ice-(rush|shadow|salute|camo|glory)|camo-diamond|stars-plate|liberty-dip)-v1|soft-freedom-v[234]",art.get("template","")):
                         item["design"]=art["template"]
                         if re.fullmatch("[A-Za-z]{3,12}",art.get("lettering") or ""):
                             item["ink"]=art["lettering"]
