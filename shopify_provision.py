@@ -394,10 +394,9 @@ def smart_collection_rule_set(tag_value: str, sport_tag: str = "") -> Dict[str, 
     col = _normalize_rule_enum(COLLECTION_RULE_FIELD, "column")
     rel = _normalize_rule_enum(COLLECTION_RULE_RELATION, "relation")
     rules = [{"column": col, "relation": rel, "condition": tag_value}]
-    if sport_tag:
-        rules.append({"column": col, "relation": rel, "condition": sport_tag})
+    # Sport tags categorize artwork only. Membership is private to this handle.
     return {
-        "appliedDisjunctively": bool(sport_tag),
+        "appliedDisjunctively": False,
         "rules": rules,
     }
 
