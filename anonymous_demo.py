@@ -349,7 +349,7 @@ def _activate_store_products(core: Any, handle: str) -> int:
     query = """
     query AnonymousStoreProducts($query: String!, $after: String) {
       products(first: 100, query: $query, after: $after) {
-        nodes { id status tags }
+        nodes { id status tags featuredMedia { status } }
         pageInfo { hasNextPage endCursor }
       }
     }
@@ -364,8 +364,11 @@ def _activate_store_products(core: Any, handle: str) -> int:
         if not page.get("hasNextPage") or not page.get("endCursor"):
             break
         cursor = str(page["endCursor"])
-    if not products:
-        raise RuntimeError("Finished anonymous store has no products tagged for its collection")
+    visible = [p for p in products if handle in (p.get("tags") or []) and
+               "ss-preview-hidden" not in p["tags"] and p.get("status") in ("DRAFT","ACTIVE")
+               and (p.get("featuredMedia") or {}).get("status") == "READY"]
+    if len(visible) < 2:
+        return len(visible)
     _tag_products(core, [str(product.get("id") or "") for product in products], handle)
     for product in products:
         if "ss-preview-hidden" in (product.get("tags") or []):
@@ -379,7 +382,7 @@ def _activate_store_products(core: Any, handle: str) -> int:
             f"products/{legacy_id}.json",
             {"product": {"id": int(legacy_id), "status": "active", "published": True}},
         )
-    return len(products)
+    return len(visible)
 
 
 def _run_build(
@@ -499,7 +502,7 @@ def _first_gear(core, handle, state, fields):
             if item["back"]:
                 try:
                     art = json.loads((product.get("a") or {}).get("value") or "{}")["sources"]["back"]
-                    if re.fullmatch(r"(soft-(mom|dad|freedom|dip|plate|diamond|white)|stitch-(base|soft)|ice-(rush|shadow|salute|camo|glory)|camo-diamond|stars-plate|liberty-dip)-v1|soft-freedom-v[234567]",art.get("template","")):
+                    if re.fullmatch(r"(soft-(mom|dad|freedom|dip|plate|diamond|white)|stitch-(base|soft)|ice-(rush|shadow|salute|camo|glory)|camo-diamond|stars-plate|liberty-dip)-v1|soft-freedom-v[2345678]",art.get("template","")):
                         item["design"]=art["template"]
                         if re.fullmatch("[A-Za-z]{3,12}",art.get("lettering") or ""):
                             item["ink"]=art["lettering"]
@@ -539,7 +542,11 @@ def _refresh_readiness(core: Any, handle: str, *, first_gear=False) -> Dict[str,
         return state
     # Reuse the existing readiness contract: optional module failures don't
     # block a store that the normal builder has already marked usable.
-    _activate_store_products(core, handle)
+    created = outreach_tracking.parse_iso(state.get("created_at"))
+    if created and datetime.now(timezone.utc)-created < timedelta(minutes=5):
+        return state
+    if _activate_store_products(core, handle) < 2:
+        return state
     ready = datetime.now(timezone.utc)
     expires = ready + timedelta(hours=48)
     return outreach_tracking.update(core, handle, {
@@ -730,10 +737,12 @@ def install_anonymous_demo_routes(app: Any, core: Any) -> bool:
                 return JSONResponse({"error": "Unable to verify product readiness. Please retry."}, status_code=503)
         elif str(state.get("status") or "") == "ready":
             try:
-                _activate_store_products(core, handle)
+                if _activate_store_products(core, handle) < 2 and _public_status(handle,state)["phase"] == "ready":
+                    state = {**state, "status":"building"}
             except Exception:
                 return JSONResponse({"error": "Unable to prepare store products. Please retry."}, status_code=503)
         payload = _public_status(handle, state)
+        payload["created_at"] = state.get("created_at")
         if payload["phase"]=="building" and state.get("_first_gear"):
             payload["first_gear"] = state["_first_gear"]
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
