@@ -504,7 +504,7 @@ def _first_gear(core, handle, state, fields):
                     art = json.loads((product.get("a") or {}).get("value") or "{}")["sources"]["back"]
                     if re.fullmatch(r"(soft-(mom|dad|freedom|dip|plate|diamond|white)|stitch-(base|soft)|ice-(rush|shadow|salute|camo|glory)|camo-diamond|stars-plate|liberty-dip)-v1|soft-freedom-v[2345678]",art.get("template","")):
                         item["design"]=art["template"]
-                        if art["template"]=="camo-diamond-v1" and re.fullmatch("[0-9a-f]{12}",art.get("camo") or ""):
+                        if art["template"] in ("camo-diamond-v1","ice-camo-v1") and re.fullmatch("[0-9a-f]{12}",art.get("camo") or ""):
                             item["camo"]=art["camo"]
                         if re.fullmatch("[A-Za-z]{3,12}",art.get("lettering") or ""):
                             item["ink"]=art["lettering"]
@@ -521,6 +521,8 @@ def _first_gear(core, handle, state, fields):
                     pass
             if "ss-lead-3413" in tags:
                 item["lead"]=1
+            elif "ss-lead-hockey-hoodie" in tags:
+                item["lead"]=1.5
             elif "G3719_front" in tags and "personalized-back" not in tags and not paired:
                 item["lead"]=2
             items[gid] = item
